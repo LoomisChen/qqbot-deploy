@@ -1,0 +1,35 @@
+# 本文件只放「对任何使用本仓库的人都有意义」的通用规则。
+# 与某台机器相关的本地路径、私人目录，请写进 .git/info/exclude（不会被提交）。
+
+# ---- 密钥与运行时配置 ----
+.env
+.env.*
+!.env.example
+!.env.group.example
+*.key
+*.pem
+secrets/
+
+# ---- 项目私有配置与运行时状态 ----
+qqbot/config/
+qqbot/data/
+qqbot/bot/personas.json
+qqbot/bot/personas/
+
+# ---- 生成物 / 缓存 ----
+**/__pycache__/
+**/*.pyc
+qqbot/out/
+qqbot/_ctx/
+qqbot/remote/_*
+qqbot/bot/_test_tmp/
+qqbot/bot/*.bak-*
+qqbot/bot/*.merged.py
+*.tgz
+*.zip
+*.dbg.py
+
+# ---- 本地工具链 ----
+.tools/
+.tmp/
+.pylibs/

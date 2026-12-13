@@ -1,0 +1,18 @@
+services:
+  qwen-agent:
+    build: .
+    image: qwen-agent:local
+    container_name: qwen-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    mem_limit: 1200m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

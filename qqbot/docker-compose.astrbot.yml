@@ -1,0 +1,20 @@
+services:
+  astrbot:
+    image: astrbot:local
+    container_name: astrbot
+    restart: unless-stopped
+    ports:
+      - "6185:6185"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/AstrBot/data
+      - /etc/localtime:/etc/localtime:ro
+    mem_limit: 900m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

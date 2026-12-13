@@ -1,0 +1,23 @@
+# 群聊大脑：连到 waylay 的 OneBot v11 正向 WS
+# qqbot:local 镜像里没有 onebot_bot.py / personas.json，用只读挂载补进去（不重建镜像）
+services:
+  groupbot:
+    image: qqbot:local
+    container_name: qqbot-group
+    restart: unless-stopped
+    command: ["python", "/app/onebot_bot.py"]
+    network_mode: host
+    env_file:
+      - .env.group
+    volumes:
+      - ./onebot_bot.py:/app/onebot_bot.py:ro
+      - ./personas.json:/app/personas.json:ro
+      - ./data:/app/data
+    mem_limit: 300m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

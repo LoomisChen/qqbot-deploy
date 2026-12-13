@@ -1,0 +1,5 @@
+docker stats --no-stream --format "{{.Name}} | mem {{.MemUsage}} ({{.MemPerc}}) | cpu {{.CPUPerc}}"
+echo "--- brain log ---"
+docker logs --tail 10 qqbot-group 2>&1 | tr -d "\r"
+echo "--- waylay log ---"
+docker logs --tail 6 waylay 2>&1 | tr -d "\r"

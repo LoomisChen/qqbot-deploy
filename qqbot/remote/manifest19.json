@@ -1,0 +1,4 @@
+[
+  {"local": "<repo>/qqbot/remote/vision_probe.py", "remote": "/opt/qqbot-bot/vision_probe.py", "mode": "644"},
+  {"local": "<repo>/qqbot/out/vision-test.png", "remote": "/opt/qqbot-bot/vision-test.png", "mode": "644"}
+]

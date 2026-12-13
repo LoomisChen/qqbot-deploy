@@ -1,0 +1,4 @@
+[
+  {"local": "<repo>/qqbot/bot/.env.group", "remote": "/opt/qqbot-bot/.env.group", "mode": "600"},
+  {"local": "<repo>/qqbot/remote/llm_check.py", "remote": "/opt/qqbot-bot/llm_check.py", "mode": "644"}
+]

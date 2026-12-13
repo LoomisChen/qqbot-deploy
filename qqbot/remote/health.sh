@@ -1,0 +1,5 @@
+curl -s --max-time 6 http://127.0.0.1:13000/api/status | tr ',' "\n" | grep -E "logged_in|uin|nickname|forward_clients"
+echo "--- ps ---"
+docker ps --format "{{.Names}} | {{.Status}}"
+echo "--- brain log ---"
+docker logs --tail 6 qqbot-group 2>&1 | tr -d "\r"

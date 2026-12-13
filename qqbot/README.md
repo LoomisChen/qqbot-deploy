@@ -1,0 +1,83 @@
+# qqbot —— 真实 QQ 号群聊机器人
+
+用一台 ECS 上的无头 QQ 客户端（waylay）登一个真实 QQ 号，把它接上大模型，让它在群里像群友一样聊天。
+
+```
+QQ 服务器
+   │  (真实协议)
+   ▼
+waylay 容器（无头 NTQQ 3.2.31 + OneBot v11 协议端）
+   │  ws://127.0.0.1:3001  (只绑本地，不暴露公网)
+   ▼
+qqbot-group 容器（onebot_bot.py 群聊大脑）
+   │  OpenAI 兼容接口
+   ▼
+阿里云百炼 qwen3.8-flash / qwen4-max
+```
+
+## 两个容器
+
+| 容器 | 镜像 | 作用 | 端口 |
+|---|---|---|---|
+| `waylay` | `micuks/waylay:0.4.3` | 无头 QQ + OneBot v11 协议端 | host 网络，`127.0.0.1:13000`（WebUI/二维码）、`127.0.0.1:3001`（OneBot WS） |
+| `qqbot-group` | `qqbot:local` | 群聊大脑：收全群消息、判断要不要接话、调模型、回群 | 无（出站长连接） |
+
+两个都用 `network_mode: host`，所以 `127.0.0.1` 就是宿主机本地；**没有任何公网端口**。
+
+## 群聊大脑怎么决定说话
+
+| 情况 | 行为 |
+|---|---|
+| 有人 @ 它 | **必回** |
+| 没人 @ | 每条消息 `REPLY_PROB` 概率插话（默认 18%），同群 `MIN_INTERVAL` 秒内不重复 |
+| 纯图片消息 | `ENABLE_VISION=true` 时下载图片喂视觉模型；关掉则直接跳过 |
+| 自己的消息 / 纯表情 | 忽略 |
+
+## 人格系统（三层覆盖，后者优先）
+
+1. `.env.group` 里的 `BOT_NAME` / `SYSTEM_PROMPT` / `REPLY_PROB`
+2. `bot/personas.json` 的 `default` + 每个群的覆盖（**改完 1 秒热生效，不用重启**）
+3. `data/persona_overrides.json` —— 主人在群里用指令改的结果（持久化，重启不丢）
+
+主人（`OWNER_QQ`）可用指令：`人格：…`、`改名：…`、`活跃点`、`闭嘴`、`你的人格`、`恢复默认`。
+
+## 常用命令
+
+```bash
+# 看状态
+curl -s http://127.0.0.1:13000/api/status
+docker ps --format '{{.Names}} | {{.Status}}'
+
+# 看日志
+docker logs -f --tail 50 qqbot-group
+
+# 重新登录（二维码约 2 分钟过期）
+curl -s http://127.0.0.1:13000/api/refresh-qr   # 刷新
+curl -s -o /tmp/qr.png http://127.0.0.1:13000/qrcode.png
+
+# 重启
+cd /opt/qqbot-bot && docker compose -f docker-compose.group.yml up -d --force-recreate
+```
+
+## 目录
+
+```
+bot/
+  onebot_bot.py              群聊大脑（单文件，无框架）
+  personas.json              默认人设 + 分群人设（热重载）
+  docker-compose.group.yml   大脑容器编排（挂载上面两个文件 + data/）
+  .env.group.example         配置模板（真实 .env.group 不入库）
+  bot.py / setup.sh / Dockerfile   早期的「官方 QQ Bot」方案，已弃用但保留
+waylay/
+  docker-compose.yml         协议端编排（镜像自带 src，不要覆盖）
+remote/                      远端诊断/运维脚本，全部可直接在服务器上 sh 执行
+STATUS.md                    ★ 现场状态 + 踩坑记录
+deploy.ps1                   一键部署（本机运行）
+```
+
+## 坑（务必先读 STATUS.md）
+
+- waylay 的镜像**不要**再挂载本地 `src/`，会覆盖镜像里的桥接代码
+- compose 自动创建的命名卷是 root 所有，容器以 uid 1000 运行 → 必须先 chown
+- 百炼 `enable_search` 必须配 `search_options.forced_search=true`，否则模型会假装搜过
+- 百炼 Key 若设了 IP 白名单，非白名单机器调用会报 `IP access denied by API-Key restriction`

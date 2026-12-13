@@ -1,0 +1,7 @@
+[
+  {"local": "<repo>/qqbot/bot/.env.group", "remote": "/opt/qqbot-bot/.env.group", "mode": "600"},
+  {"local": "<repo>/qqbot/bot/onebot_bot.py", "remote": "/opt/qqbot-bot/onebot_bot.py", "mode": "644"},
+  {"local": "<repo>/qqbot/bot/personas.json", "remote": "/opt/qqbot-bot/personas.json", "mode": "644"},
+  {"local": "<repo>/qqbot/bot/docker-compose.group.yml", "remote": "/opt/qqbot-bot/docker-compose.group.yml", "mode": "644"},
+  {"local": "<repo>/qqbot/remote/verify_persona.py", "remote": "/opt/qqbot-bot/verify_persona.py", "mode": "644"}
+]

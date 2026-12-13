@@ -1,0 +1,72 @@
+# 云上部署代码（Aliyun ECS / QQ 机器人）
+
+这台 ECS 上跑的东西全部在这里有源码：**QQ 群机器人（waylay + 群聊大脑）**、以及之前的 **Qwen-Agent WebUI**。
+目标只有一个：任何一次线上改动都能在这里找到对应提交，出问题可以 `git revert` 后退回。
+
+```
+仓库根（<repo>）
+├─ qqbot/                  ← QQ 机器人（当前主力）
+│  ├─ bot/                 onebot_bot.py、personas.json、compose、.env 模板
+│  ├─ waylay/              协议端 compose（无头 NTQQ）
+│  ├─ remote/              远端运维/诊断脚本（都是可在服务器上直接跑的 shell）
+│  ├─ STATUS.md            ★ 现场状态与踩坑记录（接手先看这个）
+│  └─ deploy.ps1           ★ 一键部署（上传 + 重启 + 打日志）
+├─ qwen-agent/             之前的 Qwen-Agent WebUI（当前已停）
+├─ rc.py                   ★ 在远程 ECS 上执行命令（走云助手 OpenAPI，不需要 SSH）
+├─ ecs_api.py / ecs_cas.py 阿里云 OpenAPI 直连调用器（签名 V1）
+└─ wechat-bot-research.md  早期方案调研
+```
+
+## 服务器
+
+| 项 | 值 |
+|---|---|
+| 实例 | `i-xxxxxxxxxxxxxxxxx`（主机名 `iZxxxxxxxxxxxxxxxxxZ`） |
+| 公网 | `198.51.100.7`（EIP，也是百炼 Key 白名单里唯一放行的 IP） |
+| 区域 / 系统 | cn-hangzhou / Alibaba Cloud Linux 3 / 2 vCPU / 1.8 GiB |
+| 登录方式 | **root + 密钥对**；`PasswordAuthentication no`、root 密码锁定，**没有开放密码登录** |
+| 远程执行 | `python rc.py --script-file <脚本>`（云助手通道，毫秒级，不需要 SSH/daemon） |
+
+## 部署流程
+
+```powershell
+# 1) 改本地文件（qqbot/bot/onebot_bot.py 等）
+# 2) 部署到服务器（上传 + 重建容器 + 打日志）
+powershell -File qqbot\deploy.ps1
+
+# 只看不重启
+powershell -File qqbot\deploy.ps1 -NoRestart
+
+# 3) 需要时单独跑诊断脚本
+python rc.py --script-file qqbot\remote\health.sh
+```
+
+`deploy.ps1` 依赖：
+
+- 本机 Python（DSH 自带）：`%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
+- 阿里云 AK：从 `%USERPROFILE%\.workbench\config.json` 读取（`rc.py` 内部完成，不写在仓库里）
+- 目标机上的 `/opt/qqbot-bot/`（首次部署见 `qqbot/STATUS.md` 的初始化记录）
+
+## 密钥怎么管
+
+**仓库里没有任何真实密钥。** `.gitignore` 已经挡住 `.env`、`.env.group`、`data/`、`secrets/`。
+
+线上密钥只存在于两处：
+
+1. 服务器 `/opt/qqbot-bot/.env.group`（`chmod 600`）
+2. 本机同名文件（部署时上传用，不入库）
+
+模板：`qqbot/bot/.env.group.example`。新机器初始化时 `cp .env.group.example .env.group` 再填值。
+
+> 百炼 Key 带 IP 白名单，只允许 `198.51.100.7` 调用；换机器要先去控制台加白名单。
+
+## 提交规范（建议）
+
+- 一次线上变更 = 一次提交，commit message 写清「改了什么 + 为什么」
+- 只在**部署成功之后**提交，保证 `HEAD` 永远等于线上版本
+- 回滚：`git revert <sha>` → `powershell -File qqbot\deploy.ps1`
+
+## 状态与踩坑
+
+- 现场状态、待办、所有踩过的坑（镜像拉取 / 卷权限 / 403 的两种文案 / forced_search / 图片 URL）：见 [qqbot/STATUS.md](qqbot/STATUS.md)
+- 架构与运行参数：见 [qqbot/README.md](qqbot/README.md)

@@ -1,0 +1,29 @@
+# waylay = 无头 NTQQ（QQ 客户端 Linux 版）+ OneBot v11 协议端
+# 注意：镜像内已自带 /app/qq-bridge/src，不要再挂载本地 src 覆盖它。
+services:
+  waylay:
+    image: micuks/waylay:0.4.3
+    container_name: waylay
+    restart: unless-stopped
+    # host 网络：WebUI/QR 13000 与 OneBot WS 3001 都只绑 127.0.0.1，不暴露公网
+    network_mode: host
+    environment:
+      # 首次留空 -> 出二维码扫码登录；登录成功后自动记住 uin，重启免扫码
+      - AUTO_LOGIN_QQ=
+      - AUTO_RELOGIN=true
+      - BRIDGE_HOST=127.0.0.1
+      - BRIDGE_PORT=13000
+      - ONEBOT_WS_HOST=127.0.0.1
+      - ONEBOT_WS_PORT=3001
+    volumes:
+      - waylay_qq:/home/node/.config/QQ
+    shm_size: "256m"
+    mem_limit: 1400m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  waylay_qq:

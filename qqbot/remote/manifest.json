@@ -1,0 +1,7 @@
+[
+  {"local": "<repo>/qqbot/bot/onebot_bot.py", "remote": "/opt/qqbot-bot/onebot_bot.py", "mode": "644"},
+  {"local": "<repo>/qqbot/bot/.env.group", "remote": "/opt/qqbot-bot/.env.group", "mode": "600"},
+  {"local": "<repo>/qqbot/bot/docker-compose.group.yml", "remote": "/opt/qqbot-bot/docker-compose.group.yml", "mode": "644"},
+  {"local": "<repo>/qqbot/waylay/docker-compose.yml", "remote": "/opt/qqbot-bot/docker-compose.waylay.yml", "mode": "644"},
+  {"local": "<repo>/qqbot/bot/setup-group.sh", "remote": "/opt/qqbot-bot/setup-group.sh", "mode": "755"}
+]

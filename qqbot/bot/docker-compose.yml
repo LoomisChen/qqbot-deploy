@@ -1,0 +1,16 @@
+services:
+  qqbot:
+    build: .
+    image: qqbot:local
+    container_name: qqbot
+    restart: unless-stopped
+    env_file:
+      - .env
+    mem_limit: 300m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

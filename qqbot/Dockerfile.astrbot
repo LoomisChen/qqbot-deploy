@@ -1,0 +1,32 @@
+# AstrBot built from source, with mirrors patched for mainland China.
+# Stage 1: build the Vue dashboard (no prebuilt dist in the repo).
+FROM node:22-slim AS web
+ENV NPM_CONFIG_REGISTRY=https://registry.npmmirror.com \
+    NODE_OPTIONS=--max-old-space-size=1536
+WORKDIR /web
+COPY dashboard/ /web/
+# pnpm-workspace.yaml has no "packages" field (pnpm 9 rejects it), so use npm.
+RUN npm install --no-audit --no-fund --legacy-peer-deps && npx vite build
+
+# Stage 2: AstrBot runtime
+FROM python:3.12-slim
+ENV PYTHONUNBUFFERED=1 \
+    PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
+    PIP_TRUSTED_HOST=mirrors.aliyun.com \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends tini ca-certificates curl \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /AstrBot
+COPY . /AstrBot/
+COPY --from=web /web/dist /AstrBot/astrbot/dashboard/dist
+
+RUN python -m pip install --no-cache-dir -e . \
+ && python -m pip install --no-cache-dir socksio pilk
+
+EXPOSE 6185
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
+CMD ["python", "main.py"]
