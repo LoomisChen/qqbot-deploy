@@ -34,6 +34,31 @@ qqbot/config.example/         ← 可入库示例（不含任何个人信息）
 
 第一行 `# xxx` 是显示名，其余全文作为提示词。
 
+## 每个会话用不同模型
+
+`personas.json` 的 `default` / `groups.<群号>` / `groups.__private__` 都可以写 `model`：
+
+```json
+{
+  "default": { "model": null },              // null = 跟随 .env.group 里的 MODEL
+  "groups": {
+    "123456789":   { "model": "qwen4-max" },  // 这个群用旗舰
+    "__private__": { "model": "qwen3.8-flash" }
+  }
+}
+```
+
+运行时也能改（主人指令，只对当前会话生效）：
+
+| 指令 | 效果 |
+|---|---|
+| `模型：qwen4-max` | 当前群/私聊改用这个模型 |
+| `模型：默认` | 改回全局 MODEL |
+| `你的人格` | 回报当前生效的模型与设定 |
+
+> 只有百炼 Key 放行范围内的模型能用：目前是 `qwen3.8-flash` 和 `qwen4-max`。
+> 换别的会返回 `403 Access denied by API-Key restrictions`，需要先去百炼控制台把它加进「访问模型范围」。
+
 ## 用法
 
 1. 复制示例起步：

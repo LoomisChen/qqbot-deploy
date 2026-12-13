@@ -124,6 +124,7 @@ BASE_PERSONA = {
     "reply_prob": REPLY_PROB,
     "min_interval": MIN_INTERVAL,
     "search": None,           # None = follow the global ENABLE_SEARCH gate
+    "model": None,            # None = 用全局 MODEL；可按群/私聊单独指定
 }
 
 # --- owner commands (deterministic; anchored so casual chat never triggers them) ---
@@ -132,6 +133,8 @@ CMD_SET_PROMPT = re.compile(
     r"(?:人格|人设|性格|设定)\s*(?:改成|设为|变成|修改为|[:：]|　|\s)\s*(.+)$", re.S)
 CMD_SET_NAME = re.compile(r"^\s*[/#]?\s*(?:改|换|设置)?\s*(?:名字|昵称|网名|名)\s*"
                           r"(?:改成|设为|叫|[:：]|　|\s)\s*(\S{1,20})\s*$")
+CMD_SET_MODEL = re.compile(r"^\s*[/#]?\s*(?:模型|换模型|用模型|改模型)\s*"
+                           r"(?:改成|设为|换成|为|[:：]|　|\s)\s*(\S{1,40})\s*$")
 CMD_SHOW = re.compile(r"^\s*[/#]?\s*(?:你的人格|你的设定|当前人格|人格|人设)\s*[?？]?\s*$")
 CMD_RESET = re.compile(r"^\s*[/#]?\s*(?:重置人格|重置人设|恢复默认|恢复原样|忘了吧|初始化)\s*$")
 CMD_USE_PERSONA = re.compile(
@@ -270,8 +273,9 @@ def is_owner(uid) -> bool:
 
 def describe_persona(p: dict) -> str:
     search = "跟随全局" if p["search"] is None else ("开" if p["search"] else "关")
+    model = p.get("model") or f"{MODEL}（全局）"
     return (f"我现在叫「{p['name']}」，插话概率 {p['reply_prob']:.0%}，"
-            f"同群冷却 {p['min_interval']:.0f} 秒，联网 {search}。\n"
+            f"同群冷却 {p['min_interval']:.0f} 秒，联网 {search}，模型 {model}。\n"
             f"设定：{p['prompt'][:120]}")
 
 
@@ -441,7 +445,7 @@ def admin_status() -> str:
         eye += "（总开关）"
     return "\n".join([
         "🛠 千问 · 管理通道",
-        f"模型 {MODEL} ｜ 联网 {net} ｜ 看图 {eye}",
+        f"模型 {MODEL}（默认）｜ 联网 {net} ｜ 看图 {eye}",
         f"主人 {','.join(sorted(OWNER_QQ)) or '（未设置）'} ｜ 已运行 {_uptime()}",
         f"云端 agent：{AGENT_URL if AGENT_ENABLED else '未启用'}"
         + (f"（上次 #{_agent_memory().get('last_run')}）" if _agent_memory().get("last_run") else ""),
@@ -931,6 +935,19 @@ def handle_owner_command(group_id: str, text: str) -> str | None:
     current = persona_for(group_id)
     library = load_persona_library()
 
+    m = CMD_SET_MODEL.match(text)
+    if m:
+        wanted = m.group(1).strip(" ：:，,。")
+        data, bucket = _override_bucket(group_id)
+        if wanted in ("默认", "default", "全局", "全局默认", "恢复默认"):
+            bucket.pop("model", None)
+            save_overrides(data)
+            return f"好，这个会话改回默认模型 {MODEL}。"
+        bucket["model"] = wanted
+        save_overrides(data)
+        print(f"[bot] owner set model for {group_id}: {wanted}", flush=True)
+        return f"好，这里以后用 {wanted} 回。\n(只在这个会话生效，说「模型：默认」换回来)"
+
     if CMD_LIST_PERSONAS.match(text):
         if not library:
             return "人格库是空的。把 .md 丢进 data/personas/ 就会自动出现。"
@@ -1095,6 +1112,16 @@ async def send(ws, action: str, params: dict) -> None:
     await ws.send_str(json.dumps(payload, ensure_ascii=False))
 
 
+def strip_name_prefix(answer: str, name: str) -> str:
+    """Drop a leading "名字：" the model sometimes adds, and outer quotes."""
+    answer = re.sub(rf"^\s*[【\[]?\s*{re.escape(name)}\s*[】\]]?\s*[:：]\s*", "", answer)
+    answer = answer.strip()
+    if len(answer) >= 2 and answer[0] in "“\"「" and answer[-1] in "”\"」":
+        if sum(answer.count(q) for q in "“”\"「」") <= 2:
+            answer = answer[1:-1].strip()
+    return answer
+
+
 async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
                            use_search: bool, persona: dict,
                            images: list[str] | None = None) -> None:
@@ -1109,7 +1136,8 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
     system_prompt = persona["prompt"] + (SEARCH_HINT if use_search else "")
 
     use_vision = bool(images) and vision_enabled()
-    model = VISION_MODEL if use_vision else MODEL
+    base_model = persona.get("model") or MODEL     # 分群/分会话可用不同模型
+    model = VISION_MODEL if use_vision else base_model
     user_content = None          # 无图走纯文本；必须有初值，否则下面会 UnboundLocal
     if use_vision:
         parts = [{"type": "text",
@@ -1124,9 +1152,12 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
             user_content = parts
         else:
             use_vision = False
-            model = MODEL
+            model = base_model
     if user_content is None:
-        user_content = f"群聊记录：\n{convo}\n\n请接着聊一句。"
+        user_content = (f"群聊记录：\n{convo}\n\n"
+                        f"现在轮到你以「{persona['name']}」的身份在群里说一句。"
+                        "只输出你要说的那句话本身：不要加名字前缀，不要解释，不要旁白，"
+                        "不要用引号把整句包起来。")
 
     try:
         resp = await llm.chat.completions.create(
@@ -1135,7 +1166,7 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
-            temperature=0.9,
+            temperature=0.75,
             timeout=90,
             **search_kwargs(use_search if not use_vision else False),
         )
@@ -1146,6 +1177,9 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
 
     if not answer:
         return
+    answer = strip_name_prefix(answer, persona["name"])
+    if not answer:
+        return
     last_spoke[key] = now
     await send(ws, "send_group_msg", {
         "group_id": int(key.split(":")[1]),
@@ -1154,6 +1188,9 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
     tags = persona["name"] + ("|web" if use_search and not use_vision else "") \
         + ("|pic" if use_vision else "")
     print(f"[bot] -> {key} [{tags}]: {answer[:100]}", flush=True)
+    # 把自己刚说的话写回上下文：否则每条回复都是"失忆"的，会重复、会自相矛盾
+    transcript.append(f"{persona['name']}: {answer}")
+    del transcript[:-HISTORY_SIZE * 2]
 
 
 async def handle_event(ws, event: dict) -> None:
@@ -1230,15 +1267,19 @@ async def handle_event(ws, event: dict) -> None:
         del histories[key][:-HISTORY_SIZE * 2]
         persona = persona_for("__private__")
         use_search = wants_web(text, True, persona)
+        convo = "\n".join(histories[key][-HISTORY_SIZE:])
+        user_content = (f"对话记录：\n{convo}\n\n"
+                        f"现在轮到你以「{persona['name']}」的身份回一句。"
+                        "只输出你要说的那句话本身：不要加名字前缀，不要解释，不要旁白。")
         try:
             resp = await llm.chat.completions.create(
-                model=MODEL,
+                model=persona.get("model") or MODEL,
                 messages=[
                     {"role": "system",
                      "content": persona["prompt"] + (SEARCH_HINT if use_search else "")},
-                    {"role": "user", "content": text},
+                    {"role": "user", "content": user_content},
                 ],
-                temperature=0.8,
+                temperature=0.75,
                 timeout=60,
                 **search_kwargs(use_search),
             )
@@ -1246,12 +1287,15 @@ async def handle_event(ws, event: dict) -> None:
         except Exception as exc:
             print(f"[bot] LLM error: {type(exc).__name__}: {exc}", flush=True)
             return
+        answer = strip_name_prefix(answer, persona["name"])
         if answer:
             await send(ws, "send_private_msg", {
                 "user_id": int(uid),
                 "message": [{"type": "text", "data": {"text": answer}}],
             })
             print(f"[bot] -> {key} [{persona['name']}]: {answer[:100]}", flush=True)
+            histories[key].append(f"{persona['name']}: {answer}")
+            del histories[key][:-HISTORY_SIZE * 2]
 
 
 async def flush_loop() -> None:

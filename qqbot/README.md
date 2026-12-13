@@ -83,9 +83,15 @@ deploy.ps1                   一键部署（本机运行，会把 config/ 一起
 | 内容 | 放在哪 | 是否入库 |
 |---|---|---|
 | 百炼 Key、OWNER_QQ、插话概率 | `bot/.env.group` | ❌ 只留 `.env.group.example` |
-| 默认人设、分群覆盖 | `config/personas.json` | ❌ 只留 `config.example/personas.json` |
+| 默认人设、分群覆盖、分群模型 | `config/personas.json` | ❌ 只留 `config.example/personas.json` |
 | 人设卡库（`切换人格：<名字>`） | `config/personas/*.md` | ❌ 只留 `config.example/personas/` |
 | 运行时状态（主人改过的覆盖、群号） | 服务器 `/opt/qqbot-bot/data/` | ❌ `qqbot/data/` 已忽略 |
+
+### 每个会话不同模型
+
+`personas.json` 里 `default` / `groups.<群号>` / `groups.__private__` 都可写 `model`（`null` = 用全局 `MODEL`）。
+主人也能在会话里直接改：`模型：qwen4-max` → `模型：默认` 还原。
+当前 Key 只放行 `qwen3.8-flash` / `qwen4-max`，换别的模型需先在百炼控制台加进「访问模型范围」。
 
 首次拉下仓库后：
 
