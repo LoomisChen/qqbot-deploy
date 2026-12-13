@@ -226,6 +226,45 @@ async def reply_flow():
 
 asyncio.run(reply_flow())
 
+print("== 13. 云端 agent 指令解析 ==")
+a = bot.handle_admin_command("跑 看一下 qqbot-group 最近 10 行日志")
+check("跑 -> AgentAction", isinstance(a, bot.AgentAction) and a.kind == "run"
+      and a.arg.startswith("看一下"), a)
+a = bot.handle_admin_command("继续 再查一次")
+check("继续 -> continue", isinstance(a, bot.AgentAction) and a.kind == "continue", a)
+check("任务 -> list", getattr(bot.handle_admin_command("任务"), "kind", None) == "list")
+r = bot.handle_admin_command("结果 r3")
+check("结果 r3", getattr(r, "kind", None) == "result" and r.arg == "r3", r)
+check("停 r3", getattr(bot.handle_admin_command("停 r3"), "kind", None) == "stop")
+check("帮助含跑", "跑 <任务>" in bot.handle_admin_command("帮助"))
+
+print("== 14. agent 结果出箱（断线不丢） ==")
+
+
+async def outbox_flow():
+    class W:
+        def __init__(self):
+            self.sent = []
+
+        async def send_str(self, payload):
+            self.sent.append(json.loads(payload))
+
+    w = W()
+    await bot.outbox_put("100000009", "结果文本")
+    bot.CURRENT_WS = w
+    await bot.flush_outbox()
+    check("出箱送达", len(w.sent) == 1 and "结果文本" in w.sent[0]["params"]["message"][0]["data"]["text"])
+    check("出箱清空", not os.listdir(bot.AGENT_OUTBOX))
+
+    # 没起 agent 服务时，「跑」要给出明确提示而不是静默失败
+    w2 = W()
+    await bot.run_agent_action(w2, "100000009", bot.AgentAction("run", "看看日志"))
+    text = w2.sent[0]["params"]["message"][0]["data"]["text"] if w2.sent else ""
+    check("agent 离线有提示", "没响应" in text, text[:80])
+
+
+asyncio.run(outbox_flow())
+
 print()
 if FAILS:
     print(f"FAILED {len(FAILS)}: {FAILS}")

@@ -85,6 +85,15 @@ ADMIN_REFUSE_TEXT = os.getenv(
     "ADMIN_REFUSE_TEXT", "这是主人的管理通道，我只在群里聊天。").strip()
 ADMIN_REFUSE_COOLDOWN = float(os.getenv("ADMIN_REFUSE_COOLDOWN", "600"))
 
+# --- 云端 agent（dsh headless，装在 dsh-agent 容器里，HTTP 唤起）---
+AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:7788").rstrip("/")
+AGENT_ENABLED = os.getenv("AGENT_ENABLED", "true").strip().lower() != "false" and bool(AGENT_URL)
+AGENT_TIMEOUT = int(os.getenv("AGENT_TIMEOUT", "900"))
+AGENT_SESSION_FILE = os.path.join(DATA_DIR, "agent_session.json")
+AGENT_OUTBOX = os.path.join(DATA_DIR, "agent_outbox")
+CURRENT_WS = None
+LAST_RUN_ID = ""
+
 # --- vision: read the pictures people post in the group ---
 ENABLE_VISION = os.getenv("ENABLE_VISION", "true").strip().lower() != "false"
 VISION_MODEL = os.getenv("VISION_MODEL", "").strip() or MODEL
@@ -358,6 +367,9 @@ ADMIN_HELP = """🛠 千问 · 管理通道
 群 <群号> 人格：<描述> ｜ 改名：<名字> ｜ 切换人格：<名字>
 群 <群号> 闭嘴 ｜ 活跃点 ｜ 联网 开|关 ｜ 重置
 
+云端 agent
+跑 <任务> ｜ 继续 <补充> ｜ 任务 ｜ 结果 [编号] ｜ 停 [编号]
+
 「重置」= 清掉默认覆盖，回到 personas.json 的设定。"""
 
 ADMIN_STATUS = re.compile(r"^\s*(?:状态|情况|status|/status)\s*$", re.I)
@@ -376,6 +388,13 @@ ADMIN_SEARCH = re.compile(
 ADMIN_VISION = re.compile(
     r"^\s*(?:看图|识图|vision)\s*[:：]?\s*(开|关|on|off|跟随|自动|auto|true|false)\s*$",
     re.I)
+
+# 云端 agent：跑任务 / 继续 / 列表 / 结果 / 停
+ADMIN_RUN = re.compile(r"^\s*(?:/跑|跑|执行|干|agent)\s*[:：]?\s+(\S.*)$", re.S)
+ADMIN_CONTINUE = re.compile(r"^\s*(?:继续|接着|续|/继续)\s*[:：]?\s+(\S.*)$", re.S)
+ADMIN_TASKS = re.compile(r"^\s*(?:任务|任务列表|/tasks|/task)\s*[?？]?\s*$", re.I)
+ADMIN_RESULT = re.compile(r"^\s*(?:结果|看结果|进度|/result)\s*[:：]?\s*(\S*)\s*$", re.I)
+ADMIN_AGENT_STOP = re.compile(r"^\s*(?:停|停止|中止|/stop)\s*[:：]?\s*(\S*)\s*$", re.I)
 
 _refused_at: dict[str, float] = {}
 
@@ -424,6 +443,8 @@ def admin_status() -> str:
         "🛠 千问 · 管理通道",
         f"模型 {MODEL} ｜ 联网 {net} ｜ 看图 {eye}",
         f"主人 {','.join(sorted(OWNER_QQ)) or '（未设置）'} ｜ 已运行 {_uptime()}",
+        f"云端 agent：{AGENT_URL if AGENT_ENABLED else '未启用'}"
+        + (f"（上次 #{_agent_memory().get('last_run')}）" if _agent_memory().get("last_run") else ""),
         "",
         f"默认人设：{base['name']} ｜ 插话 {base['reply_prob']:.0%} ｜ "
         f"冷却 {base['min_interval']:.0f}s ｜ 联网 {search_label(base)}",
@@ -552,6 +573,22 @@ def handle_admin_command(text: str) -> str:
     if m:
         return admin_group_command(m.group(1), m.group(2).strip())
 
+    # 云端 agent：需要网络的动作用 AgentAction 交给异步层
+    m = ADMIN_RUN.match(text)
+    if m:
+        return AgentAction("run", m.group(1))
+    m = ADMIN_CONTINUE.match(text)
+    if m:
+        return AgentAction("continue", m.group(1))
+    if ADMIN_TASKS.match(text):
+        return AgentAction("list")
+    m = ADMIN_RESULT.match(text)
+    if m:
+        return AgentAction("result", m.group(1))
+    m = ADMIN_AGENT_STOP.match(text)
+    if m:
+        return AgentAction("stop", m.group(1))
+
     m = ADMIN_SWITCH.match(text)
     if m:
         return admin_switch_persona("", m.group(1))
@@ -661,8 +698,218 @@ async def handle_admin_private(ws, uid: str, text: str, images: list[str]) -> No
         return
 
     reply = handle_admin_command(text)
+    if isinstance(reply, AgentAction):
+        await run_agent_action(ws, uid, reply)
+        print(f"[bot] -> {key} [agent:{reply.kind}] {reply.arg[:60]}", flush=True)
+        return
     await send_private(ws, uid, reply)
     print(f"[bot] -> {key} [admin]: {reply[:100]}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# 云端 agent：dsh-agent 容器（dsh headless + HTTP /run）
+# ---------------------------------------------------------------------------
+
+class AgentAction:
+    """管理通道里需要网络才能执行的动作，交给异步层去做。"""
+
+    def __init__(self, kind: str, arg: str = ""):
+        self.kind = kind
+        self.arg = arg
+
+    def __repr__(self) -> str:
+        return f"AgentAction({self.kind!r}, {self.arg!r})"
+
+
+AGENT_ICON = {"running": "🏃", "queued": "⏳", "done": "✅",
+              "failed": "❌", "stopped": "⏹", "timeout": "⌛"}
+
+
+async def _agent_call(method: str, path: str, payload=None, timeout: float = 6.0):
+    if not AGENT_ENABLED:
+        return None
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as sess:
+            async with sess.request(method, AGENT_URL + path, json=payload) as resp:
+                if resp.status >= 400:
+                    print(f"[bot] agent http {resp.status}: {(await resp.text())[:200]}",
+                          flush=True)
+                    return None
+                return await resp.json()
+    except Exception as exc:
+        print(f"[bot] agent call failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
+def _agent_memory() -> dict:
+    try:
+        with open(AGENT_SESSION_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _agent_remember(**kw) -> None:
+    data = _agent_memory()
+    data.update({k: v for k, v in kw.items() if v})
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = AGENT_SESSION_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, AGENT_SESSION_FILE)
+    except Exception as exc:
+        print(f"[bot] agent memory write failed: {exc}", flush=True)
+
+
+async def outbox_put(uid: str, text: str) -> None:
+    """Park a finished result on disk so a bot restart never loses it."""
+    try:
+        os.makedirs(AGENT_OUTBOX, exist_ok=True)
+        path = os.path.join(AGENT_OUTBOX, f"{time.time():.0f}-{random.randint(1000, 9999)}.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"uid": uid, "text": text}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as exc:
+        print(f"[bot] outbox write failed: {exc}", flush=True)
+
+
+async def flush_outbox(ws=None) -> None:
+    ws = ws or CURRENT_WS
+    if ws is None:
+        return
+    try:
+        names = sorted(os.listdir(AGENT_OUTBOX))
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(AGENT_OUTBOX, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            os.replace(path, path + ".bad")
+            continue
+        try:
+            await send_private(ws, str(data.get("uid", "")), str(data.get("text", "")))
+        except Exception as exc:
+            print(f"[bot] outbox send failed: {type(exc).__name__}: {exc}", flush=True)
+            return
+        os.remove(path)
+
+
+def format_agent_result(d: dict) -> str:
+    status = str(d.get("status") or "?")
+    head = {"done": "✅ 跑完了", "failed": "❌ 跑挂了", "timeout": "⌛ 超时了",
+            "stopped": "⏹ 已停"}.get(status, status)
+    lines = [f"{head} #{d.get('id')}（{d.get('steps', 0)} 步）"]
+    text = (d.get("text") or "").strip()
+    if text:
+        lines.append(text)
+    err = (d.get("error") or "").strip()
+    if err:
+        lines.append(f"错误：{err[:400]}")
+    if status == "failed" and not text and not err:
+        lines.append("模型/工具没给出结果，发「结果 " + str(d.get("id")) + "」看细节。")
+    return "\n".join(lines)
+
+
+def format_agent_list(runs: list) -> str:
+    if not runs:
+        return "还没有任务。发「跑 <任务>」给我，我在云上开一个。"
+    lines = ["最近任务："]
+    for r in runs[:8]:
+        icon = AGENT_ICON.get(str(r.get("status")), "•")
+        lines.append(f"{icon} {r.get('id')} {str(r.get('task') or '')[:42]}"
+                     f"（{r.get('steps', 0)} 步）")
+    lines.append("详情：结果 <编号> ｜ 中止：停 <编号> ｜ 接着聊：继续 <补充>")
+    return "\n".join(lines)
+
+
+async def watch_agent_run(uid: str, run_id: str) -> None:
+    deadline = time.time() + AGENT_TIMEOUT + 180
+    while time.time() < deadline:
+        await asyncio.sleep(4)
+        d = await _agent_call("GET", f"/run/{run_id}", timeout=8)
+        if not d:
+            continue
+        if d.get("status") in ("done", "failed", "stopped", "timeout"):
+            if d.get("sessionId"):
+                _agent_remember(session=d["sessionId"])
+            await outbox_put(uid, format_agent_result(d))
+            await flush_outbox()
+            print(f"[bot] agent run {run_id} {d.get('status')} "
+                  f"({d.get('steps', 0)} steps)", flush=True)
+            return
+    await outbox_put(uid, f"⌛ #{run_id} 太久没动静，我先不等了。发「结果 {run_id}」看它最后到哪一步。")
+
+
+async def run_agent_action(ws, uid: str, action: AgentAction) -> None:
+    if not AGENT_ENABLED:
+        await send_private(ws, uid, "云端 agent 没开（AGENT_ENABLED=false）。")
+        return
+
+    if action.kind in ("run", "continue"):
+        task = action.arg.strip()
+        if len(task) < 2:
+            await send_private(ws, uid, "任务太短了。用法：跑 看一下 qqbot-group 最近的日志")
+            return
+        session = _agent_memory().get("session") if action.kind == "continue" else None
+        if action.kind == "continue" and not session:
+            await send_private(ws, uid, "还没有能接着聊的会话，先用「跑 <任务>」开一个。")
+            return
+        data = await _agent_call("POST", "/run",
+                                 {"task": task, "sessionId": session,
+                                  "timeoutMs": AGENT_TIMEOUT * 1000},
+                                 timeout=12)
+        if not data or not data.get("id"):
+            await send_private(ws, uid, "云端 agent 没响应（可能刚重启）。过几秒再发一次，"
+                                        "或用「任务」看它活着没有。")
+            return
+        global LAST_RUN_ID
+        LAST_RUN_ID = str(data["id"])
+        _agent_remember(last_run=LAST_RUN_ID)
+        asyncio.create_task(watch_agent_run(uid, LAST_RUN_ID))
+        tail = "（接着上一个会话）" if session else ""
+        await send_private(ws, uid, f"🤖 开跑 #{LAST_RUN_ID}{tail}\n{task[:120]}\n"
+                                    "跑完我把结果发你；「任务」看状态，「停 " + LAST_RUN_ID + "」中止。")
+        return
+
+    if action.kind == "list":
+        data = await _agent_call("GET", "/runs?limit=8", timeout=6)
+        if not data:
+            await send_private(ws, uid, "读不到云端 agent 的任务列表（它可能离线了）。")
+            return
+        await send_private(ws, uid, format_agent_list(data.get("runs") or []))
+        return
+
+    rid = action.arg.strip() or LAST_RUN_ID or _agent_memory().get("last_run", "")
+    if not rid:
+        await send_private(ws, uid, "还没跑过任务。用法：跑 <任务>")
+        return
+
+    if action.kind == "result":
+        d = await _agent_call("GET", f"/run/{rid}", timeout=8)
+        if not d:
+            await send_private(ws, uid, f"找不到任务 {rid}（或 agent 离线）。")
+            return
+        if d.get("status") in ("queued", "running"):
+            await send_private(ws, uid, f"🏃 #{rid} 还在跑（{d.get('steps', 0)} 步）"
+                                        f"{chr(10) + d.get('lastAction', '') if d.get('lastAction') else ''}")
+            return
+        await send_private(ws, uid, format_agent_result(d))
+        return
+
+    if action.kind == "stop":
+        d = await _agent_call("POST", f"/run/{rid}/stop", {}, timeout=8)
+        if not d:
+            await send_private(ws, uid, f"停不了 {rid}（或 agent 离线）。")
+            return
+        await send_private(ws, uid, f"⏹ 让 #{rid} 停了。" if d.get("stopped")
+                           else f"#{rid} 已经结束了，没在跑。")
+        return
 
 
 def _override_bucket(group_id: str) -> dict:
@@ -1007,14 +1254,27 @@ async def handle_event(ws, event: dict) -> None:
             print(f"[bot] -> {key} [{persona['name']}]: {answer[:100]}", flush=True)
 
 
+async def flush_loop() -> None:
+    """定期把 agent 结果出箱推给主人，断线也不用怕丢。"""
+    while True:
+        await asyncio.sleep(15)
+        try:
+            await flush_outbox()
+        except Exception as exc:
+            print(f"[bot] flush loop error: {type(exc).__name__}: {exc}", flush=True)
+
+
 async def run() -> None:
-    global self_id
+    global self_id, CURRENT_WS
     backoff = 3
+    asyncio.create_task(flush_loop())
     while True:
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(WS_URL, heartbeat=30) as ws:
+                    CURRENT_WS = ws
                     print(f"[bot] connected to {WS_URL}", flush=True)
+                    await flush_outbox(ws)
                     base = persona_for("")
                     search_desc = ("off" if not search_enabled(base) else
                                    f"on (on_at={SEARCH_ON_AT}, {len(SEARCH_KEYWORDS)} keywords)")
