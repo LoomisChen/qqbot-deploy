@@ -125,6 +125,7 @@ BASE_PERSONA = {
     "min_interval": MIN_INTERVAL,
     "search": None,           # None = follow the global ENABLE_SEARCH gate
     "model": None,            # None = 用全局 MODEL；可按群/私聊单独指定
+    "reasoning_effort": None,  # None = 不传该参数；可选 low/medium/high/max
 }
 
 # --- owner commands (deterministic; anchored so casual chat never triggers them) ---
@@ -135,6 +136,8 @@ CMD_SET_NAME = re.compile(r"^\s*[/#]?\s*(?:改|换|设置)?\s*(?:名字|昵称|�
                           r"(?:改成|设为|叫|[:：]|　|\s)\s*(\S{1,20})\s*$")
 CMD_SET_MODEL = re.compile(r"^\s*[/#]?\s*(?:模型|换模型|用模型|改模型)\s*"
                            r"(?:改成|设为|换成|为|[:：]|　|\s)\s*(\S{1,40})\s*$")
+CMD_SET_EFFORT = re.compile(r"^\s*[/#]?\s*(?:思考|思考强度|思考等级|推理|推理强度)\s*"
+                            r"(?:改成|设为|换成|为|[:：]|　|\s)\s*(\S{1,20})\s*$")
 CMD_SHOW = re.compile(r"^\s*[/#]?\s*(?:你的人格|你的设定|当前人格|人格|人设)\s*[?？]?\s*$")
 CMD_RESET = re.compile(r"^\s*[/#]?\s*(?:重置人格|重置人设|恢复默认|恢复原样|忘了吧|初始化)\s*$")
 CMD_USE_PERSONA = re.compile(
@@ -274,8 +277,10 @@ def is_owner(uid) -> bool:
 def describe_persona(p: dict) -> str:
     search = "跟随全局" if p["search"] is None else ("开" if p["search"] else "关")
     model = p.get("model") or f"{MODEL}（全局）"
+    effort = p.get("reasoning_effort") or "默认"
     return (f"我现在叫「{p['name']}」，插话概率 {p['reply_prob']:.0%}，"
-            f"同群冷却 {p['min_interval']:.0f} 秒，联网 {search}，模型 {model}。\n"
+            f"同群冷却 {p['min_interval']:.0f} 秒，联网 {search}，"
+            f"模型 {model}，思考 {effort}。\n"
             f"设定：{p['prompt'][:120]}")
 
 
@@ -948,6 +953,21 @@ def handle_owner_command(group_id: str, text: str) -> str | None:
         print(f"[bot] owner set model for {group_id}: {wanted}", flush=True)
         return f"好，这里以后用 {wanted} 回。\n(只在这个会话生效，说「模型：默认」换回来)"
 
+    m = CMD_SET_EFFORT.match(text)
+    if m:
+        wanted = m.group(1).strip(" ：:，,。").lower()
+        data, bucket = _override_bucket(group_id)
+        if wanted in ("默认", "default", "无", "关", "off", "none", "auto"):
+            bucket.pop("reasoning_effort", None)
+            save_overrides(data)
+            return "好，这个会话的思考强度回到默认。"
+        if wanted not in ("low", "medium", "high", "max"):
+            return "思考强度只有 low / medium / high / max（或「默认」）。"
+        bucket["reasoning_effort"] = wanted
+        save_overrides(data)
+        print(f"[bot] owner set reasoning_effort for {group_id}: {wanted}", flush=True)
+        return f"好，这里以后用 {wanted} 思考强度。\n(只在这个会话生效，说「思考：默认」换回来)"
+
     if CMD_LIST_PERSONAS.match(text):
         if not library:
             return "人格库是空的。把 .md 丢进 data/personas/ 就会自动出现。"
@@ -1107,6 +1127,13 @@ def search_kwargs(use_search: bool) -> dict:
     }}
 
 
+def effort_kwargs(persona: dict) -> dict:
+    """Per-session thinking depth. qwen4-max honours reasoning_effort=max
+    (reasoning tokens 21 -> ~158); enable_thinking/thinking.type do nothing."""
+    effort = (persona.get("reasoning_effort") or "").strip()
+    return {"reasoning_effort": effort} if effort else {}
+
+
 async def send(ws, action: str, params: dict) -> None:
     payload = {"action": action, "params": params, "echo": str(time.time())}
     await ws.send_str(json.dumps(payload, ensure_ascii=False))
@@ -1168,6 +1195,7 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
             ],
             temperature=0.75,
             timeout=90,
+            **effort_kwargs(persona),
             **search_kwargs(use_search if not use_vision else False),
         )
         answer = (resp.choices[0].message.content or "").strip()
@@ -1281,6 +1309,7 @@ async def handle_event(ws, event: dict) -> None:
                 ],
                 temperature=0.75,
                 timeout=60,
+                **effort_kwargs(persona),
                 **search_kwargs(use_search),
             )
             answer = (resp.choices[0].message.content or "").strip()

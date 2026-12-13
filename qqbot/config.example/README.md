@@ -34,15 +34,15 @@ qqbot/config.example/         ← 可入库示例（不含任何个人信息）
 
 第一行 `# xxx` 是显示名，其余全文作为提示词。
 
-## 每个会话用不同模型
+## 每个会话用不同模型 / 思考强度
 
-`personas.json` 的 `default` / `groups.<群号>` / `groups.__private__` 都可以写 `model`：
+`personas.json` 的 `default` / `groups.<群号>` / `groups.__private__` 都可以写 `model` 和 `reasoning_effort`：
 
 ```json
 {
-  "default": { "model": null },              // null = 跟随 .env.group 里的 MODEL
+  "default": { "model": null, "reasoning_effort": null },   // null = 跟随全局
   "groups": {
-    "123456789":   { "model": "qwen4-max" },  // 这个群用旗舰
+    "123456789":   { "model": "qwen4-max", "reasoning_effort": "max" },
     "__private__": { "model": "qwen3.8-flash" }
   }
 }
@@ -54,10 +54,13 @@ qqbot/config.example/         ← 可入库示例（不含任何个人信息）
 |---|---|
 | `模型：qwen4-max` | 当前群/私聊改用这个模型 |
 | `模型：默认` | 改回全局 MODEL |
-| `你的人格` | 回报当前生效的模型与设定 |
+| `思考：max` | 思考强度设为 max（可 low / medium / high / max） |
+| `思考：默认` | 不传该参数 |
+| `你的人格` | 回报当前生效的模型、思考强度与设定 |
 
+> `reasoning_effort=max` 实测对 `qwen4-max` 有效：reasoning token 从 21 涨到约 1700，
+> 单条回复约 26 秒（默认约 2 秒）。`enable_thinking` / `thinking.type` 这些参数无效。
 > 只有百炼 Key 放行范围内的模型能用：目前是 `qwen3.8-flash` 和 `qwen4-max`。
-> 换别的会返回 `403 Access denied by API-Key restrictions`，需要先去百炼控制台把它加进「访问模型范围」。
 
 ## 用法
 

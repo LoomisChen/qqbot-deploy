@@ -1,0 +1,4 @@
+[
+  {"local": "<repo>/qqbot/remote/probe-thinking.py", "remote": "/opt/qqbot-bot/probe-thinking.py", "mode": "644"},
+  {"local": "<repo>/qqbot/remote/list-groups.py", "remote": "/opt/qqbot-bot/list-groups.py", "mode": "644"}
+]
