@@ -1,10 +1,11 @@
 """Probe whether the allowed Bailian models can read images (vision input)."""
 import base64
+import os
 import json
 import urllib.error
 import urllib.request
 
-KEY = "REDACTED_API_KEY"
+KEY = os.environ.get("API_KEY", "")
 BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 IMG = "vision-test.png"
 

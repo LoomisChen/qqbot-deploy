@@ -1,5 +1,5 @@
 #!/bin/sh
-KEY='REDACTED_API_KEY'
+KEY="${API_KEY:?export API_KEY first}"
 B=https://api.deepseek.com
 
 echo "=== 1. /models ==="

@@ -1,8 +1,9 @@
 import json
+import os
 import urllib.error
 import urllib.request
 
-KEY = "REDACTED_API_KEY"
+KEY = os.environ.get("API_KEY", "")
 BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 

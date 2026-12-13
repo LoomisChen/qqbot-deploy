@@ -1,5 +1,5 @@
 #!/bin/sh
-KEY='REDACTED_API_KEY'
+KEY="${API_KEY:?export API_KEY first}"
 D=https://dashscope.aliyuncs.com
 
 echo "=== A. 兼容模式 /models ==="

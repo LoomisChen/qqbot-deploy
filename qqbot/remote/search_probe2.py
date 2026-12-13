@@ -1,9 +1,10 @@
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 
-KEY = "REDACTED_API_KEY"
+KEY = os.environ.get("API_KEY", "")
 BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 SYS = ("你是QQ群里的一个普通成员，网名叫小无。说话简短、口语化、自然，像真人聊天，"
