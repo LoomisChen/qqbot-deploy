@@ -60,6 +60,28 @@ python rc.py --script-file qqbot\remote\health.sh
 
 > 百炼 Key 带 IP 白名单，只允许 `198.51.100.7` 调用；换机器要先去控制台加白名单。
 
+## git 在哪
+
+本机原本没装 git，仓库用的是便携版 MinGit（放在 `.tools\mingit`，**不进仓库**）：
+
+```powershell
+.tools\mingit\cmd\git.exe status
+.tools\mingit\cmd\git.exe log --oneline --decorate
+.tools\mingit\cmd\git.exe diff
+```
+
+想让它出现在 PATH 里（`git ...` 直接用），可以 `winget install --id Git.Git -e`。注意那是装到
+`C:\Program Files`，需要管理员权限，并且会触发 DSH 沙箱的文件写入限制（要授权一次）。
+
+也可以把 `.tools\mingit\cmd` 临时加进本次会话的 PATH：
+
+```powershell
+$env:PATH = "<repo>\.tools\mingit\cmd;" + $env:PATH
+```
+
+> `qqbot\deploy.ps1` 里的提示文字**故意全用英文/ASCII**：Windows PowerShell 5.1 会把无 BOM 的
+> UTF-8 脚本当 ANSI 读，中文字符串会乱码甚至导致语法错误。改这个脚本时别加中文。
+
 ## 提交规范（建议）
 
 - 一次线上变更 = 一次提交，commit message 写清「改了什么 + 为什么」

@@ -1,11 +1,14 @@
 <#
 .SYNOPSIS
-    把本仓库里的 qqbot 代码部署到 ECS，并可选重启容器。
+    Deploy the qqbot stack from this repo to the ECS instance.
 
 .DESCRIPTION
-    - 用 qqbot/remote/gen_upload.py 生成 gzip+base64 的上传脚本
-    - 用 rc.py 走阿里云云助手通道执行（不需要 SSH / 不需要保活连接）
-    - -IncludeEnvGroup 才会覆盖线上 .env.group（默认不动，避免误覆盖密钥）
+    - builds an upload script with qqbot/remote/gen_upload.py (gzip + base64)
+    - runs it through rc.py (Alibaba Cloud Assistant, no SSH needed)
+    - optionally recreates the container and prints its logs
+
+    NOTE: keep this file ASCII-only. Windows PowerShell 5.1 reads BOM-less
+    scripts as ANSI, so non-ASCII text here would break parsing.
 
 .EXAMPLE
     powershell -File qqbot\deploy.ps1
@@ -26,46 +29,47 @@ $rc = Join-Path $root "rc.py"
 $gen = Join-Path $qqbot "remote\gen_upload.py"
 
 foreach ($p in @($python, $rc, $gen)) {
-    if (-not (Test-Path $p)) { throw "找不到依赖：$p" }
+    if (-not (Test-Path $p)) { throw "missing dependency: $p" }
 }
 
 $manifest = @(
-    @{ local = Join-Path $qqbot "bot\onebot_bot.py";              remote = "/opt/qqbot-bot/onebot_bot.py";              mode = "644" },
-    @{ local = Join-Path $qqbot "bot\personas.json";              remote = "/opt/qqbot-bot/personas.json";              mode = "644" },
-    @{ local = Join-Path $qqbot "bot\docker-compose.group.yml";   remote = "/opt/qqbot-bot/docker-compose.group.yml";   mode = "644" },
-    @{ local = Join-Path $qqbot "waylay\docker-compose.yml";      remote = "/opt/qqbot-bot/docker-compose.waylay.yml";  mode = "644" }
+    @{ local = Join-Path $qqbot "bot\onebot_bot.py";            remote = "/opt/qqbot-bot/onebot_bot.py";            mode = "644" },
+    @{ local = Join-Path $qqbot "bot\personas.json";            remote = "/opt/qqbot-bot/personas.json";            mode = "644" },
+    @{ local = Join-Path $qqbot "bot\docker-compose.group.yml"; remote = "/opt/qqbot-bot/docker-compose.group.yml"; mode = "644" },
+    @{ local = Join-Path $qqbot "waylay\docker-compose.yml";    remote = "/opt/qqbot-bot/docker-compose.waylay.yml"; mode = "644" }
 )
 if ($IncludeEnvGroup) {
     $envGroup = Join-Path $qqbot "bot\.env.group"
-    if (-not (Test-Path $envGroup)) { throw "没有 $envGroup，先复制 .env.group.example 并填值" }
+    if (-not (Test-Path $envGroup)) { throw "no $envGroup - copy .env.group.example and fill it first" }
     $manifest += @{ local = $envGroup; remote = "/opt/qqbot-bot/.env.group"; mode = "600" }
 }
 
-$missing = $manifest | Where-Object { -not (Test-Path $_.local) }
-if ($missing) { throw ("缺少文件：" + (($missing | ForEach-Object { $_.local }) -join ", ")) }
+$missing = @($manifest | Where-Object { -not (Test-Path $_.local) })
+if ($missing.Count -gt 0) {
+    throw ("missing local files: " + (($missing | ForEach-Object { $_.local }) -join ", "))
+}
 
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("qqbot-deploy-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmp | Out-Null
+
 $manifestPath = Join-Path $tmp "manifest.json"
 $uploadPath = Join-Path $tmp "upload.sh"
+[System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 4),
+    (New-Object System.Text.UTF8Encoding($false)))
 
-# JSON 用无 BOM UTF-8 写，避免 gen_upload.py 解析失败
-$json = $manifest | ConvertTo-Json -Depth 4
-[System.IO.File]::WriteAllText($manifestPath, $json, (New-Object System.Text.UTF8Encoding($false)))
-
-Write-Host "==> 生成上传脚本" -ForegroundColor Cyan
+Write-Host "==> build upload script" -ForegroundColor Cyan
 & $python $gen $manifestPath $uploadPath
-if ($LASTEXITCODE -ne 0) { throw "gen_upload.py 失败" }
+if ($LASTEXITCODE -ne 0) { throw "gen_upload.py failed" }
 
-Write-Host "==> 上传到 ECS" -ForegroundColor Cyan
+Write-Host "==> upload to ECS" -ForegroundColor Cyan
 & $python $rc --script-file $uploadPath
-if ($LASTEXITCODE -ne 0) { throw "上传失败" }
+if ($LASTEXITCODE -ne 0) { throw "upload failed" }
 
 if (-not $NoRestart) {
-    Write-Host "==> 重建容器" -ForegroundColor Cyan
+    Write-Host "==> recreate container" -ForegroundColor Cyan
     & $python $rc --script-file (Join-Path $qqbot "remote\restart-group.sh")
-    if ($LASTEXITCODE -ne 0) { throw "重启失败" }
+    if ($LASTEXITCODE -ne 0) { throw "restart failed" }
 }
 
 Remove-Item -Recurse -Force $tmp
-Write-Host "==> 完成" -ForegroundColor Green
+Write-Host "==> done" -ForegroundColor Green
