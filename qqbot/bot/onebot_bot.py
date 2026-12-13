@@ -109,6 +109,7 @@ SEARCH_HINT = ("（这次附带了实时搜索结果，务必以搜索结果为�
 
 histories: dict[str, list[str]] = {}
 last_spoke: dict[str, float] = {}
+recent_replies: dict[str, list[str]] = {}   # 最近几条回复，用于压制口头禅密度
 self_id: int = 0
 
 _personas_cache: dict = {}
@@ -1134,6 +1135,35 @@ def effort_kwargs(persona: dict) -> dict:
     return {"reasoning_effort": effort} if effort else {}
 
 
+# 高辨识度但容易泛滥的词：最近几条里出现过就临时禁掉，靠引擎压密度而不是靠提示词
+REPETITION_GUARDS = (
+    ("奶茶", ("奶茶",), 5),
+    ("团购券", ("团购", "券", "比价"), 5),
+)
+
+
+def avoid_hint(key: str) -> str:
+    """Return an extra instruction telling the model to drop recently overused words."""
+    recent = recent_replies.get(key) or []
+    if not recent:
+        return ""
+    banned = []
+    for label, tokens, window in REPETITION_GUARDS:
+        tail = recent[-window:]
+        if any(any(tok in reply for tok in tokens) for reply in tail):
+            banned.append(label)
+    if not banned:
+        return ""
+    return (f"（最近你已经聊到过{'、'.join(banned)}，这次换个话题角度，"
+            f"不要出现这些词；也不要把奶茶和团购券放进同一句里。）")
+
+
+def remember_reply(key: str, answer: str) -> None:
+    bucket = recent_replies.setdefault(key, [])
+    bucket.append(answer)
+    del bucket[:-6]
+
+
 async def send(ws, action: str, params: dict) -> None:
     payload = {"action": action, "params": params, "echo": str(time.time())}
     await ws.send_str(json.dumps(payload, ensure_ascii=False))
@@ -1161,6 +1191,9 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
 
     convo = "\n".join(transcript[-HISTORY_SIZE:])
     system_prompt = persona["prompt"] + (SEARCH_HINT if use_search else "")
+    hint = avoid_hint(key)
+    if hint:
+        system_prompt += "\n" + hint
 
     use_vision = bool(images) and vision_enabled()
     base_model = persona.get("model") or MODEL     # 分群/分会话可用不同模型
@@ -1209,6 +1242,7 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
     if not answer:
         return
     last_spoke[key] = now
+    remember_reply(key, answer)
     await send(ws, "send_group_msg", {
         "group_id": int(key.split(":")[1]),
         "message": [{"type": "text", "data": {"text": answer}}],
@@ -1296,6 +1330,10 @@ async def handle_event(ws, event: dict) -> None:
         persona = persona_for("__private__")
         use_search = wants_web(text, True, persona)
         convo = "\n".join(histories[key][-HISTORY_SIZE:])
+        priv_prompt = persona["prompt"] + (SEARCH_HINT if use_search else "")
+        priv_hint = avoid_hint(key)
+        if priv_hint:
+            priv_prompt += "\n" + priv_hint
         user_content = (f"对话记录：\n{convo}\n\n"
                         f"现在轮到你以「{persona['name']}」的身份回一句。"
                         "只输出你要说的那句话本身：不要加名字前缀，不要解释，不要旁白。")
@@ -1303,8 +1341,7 @@ async def handle_event(ws, event: dict) -> None:
             resp = await llm.chat.completions.create(
                 model=persona.get("model") or MODEL,
                 messages=[
-                    {"role": "system",
-                     "content": persona["prompt"] + (SEARCH_HINT if use_search else "")},
+                    {"role": "system", "content": priv_prompt},
                     {"role": "user", "content": user_content},
                 ],
                 temperature=0.75,
@@ -1323,6 +1360,7 @@ async def handle_event(ws, event: dict) -> None:
                 "message": [{"type": "text", "data": {"text": answer}}],
             })
             print(f"[bot] -> {key} [{persona['name']}]: {answer[:100]}", flush=True)
+            remember_reply(key, answer)
             histories[key].append(f"{persona['name']}: {answer}")
             del histories[key][:-HISTORY_SIZE * 2]
 

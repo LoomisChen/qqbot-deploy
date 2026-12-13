@@ -1,0 +1,4 @@
+[
+  {"local": "<repo>/qqbot/config/personas.json", "remote": "/opt/qqbot-bot/personas.json", "mode": "644"},
+  {"local": "<repo>/qqbot/remote/sample-persona.py", "remote": "/opt/qqbot-bot/sample-persona.py", "mode": "644"}
+]

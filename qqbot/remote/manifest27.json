@@ -1,0 +1,5 @@
+[
+  {"local": "<repo>/qqbot/bot/onebot_bot.py", "remote": "/opt/qqbot-bot/onebot_bot.py", "mode": "644"},
+  {"local": "<repo>/qqbot/config/personas.json", "remote": "/opt/qqbot-bot/personas.json", "mode": "644"},
+  {"local": "<repo>/qqbot/remote/simulate-guard.py", "remote": "/opt/qqbot-bot/simulate-guard.py", "mode": "644"}
+]
