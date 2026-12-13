@@ -97,6 +97,24 @@ $env:PATH = "<repo>\.tools\mingit\cmd;" + $env:PATH
 > `qqbot\deploy.ps1` 里的提示文字**故意全用英文/ASCII**：Windows PowerShell 5.1 会把无 BOM 的
 > UTF-8 脚本当 ANSI 读，中文字符串会乱码甚至导致语法错误。改这个脚本时别加中文。
 
+### 推送（已配置成无需放宽沙箱）
+
+远端：`git@github.com:LoomisChen/qqbot-deploy.git`（**SHA-256 仓库**，本地仓库也是 sha256）。
+
+两处环境适配，缺一不可：
+
+1. SSH 密钥放在系统默认位置 `%USERPROFILE%\.ssh\id_ed25519`（不是 `.tools\ssh`）。
+   否则就得用 `core.sshCommand`，而 git 会经 `sh.exe` 执行它 —— 沙箱禁止创建信号管道，报 `Win32 error 5`。
+2. MinGit 自带的 `usr\bin\ssh.exe`（MSYS 版本）已改名为 `ssh.exe.disabled`，
+   让 git 落到系统 `C:\WINDOWS\System32\OpenSSH\ssh.exe`（原生进程，不需要管道）。
+
+配好之后普通 `git push` 就能用：
+
+```powershell
+.tools\mingit\cmd\git.exe push origin main
+.tools\mingit\cmd\git.exe push origin --tags
+```
+
 ## 提交规范（建议）
 
 - 一次线上变更 = 一次提交，commit message 写清「改了什么 + 为什么」
