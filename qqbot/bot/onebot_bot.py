@@ -3,19 +3,25 @@
 Sees *every* group message, decides when to speak:
   * always answers when @-mentioned
   * otherwise joins in randomly with reply_prob, at most once every min_interval
-  * always answers private (C2C) messages
+  * private (C2C) messages are the OWNER's management channel (管理通道): a pure
+    console — deterministic commands only, never in character, no LLM call.
+    PRIVATE_MODE=chat restores the old "answer private messages in persona".
 
-Per-group personas, three layers (later wins):
+Per-group personas, layers (later wins):
   1. env defaults (BOT_NAME/SYSTEM_PROMPT/REPLY_PROB/MIN_INTERVAL)
   2. PERSONAS_FILE (/app/personas.json) — default + per-group
-  3. runtime owner overrides (DATA_DIR/persona_overrides.json) — written by the
-     bot when its owner issues a command in a group
+  3. runtime owner overrides (DATA_DIR/persona_overrides.json) — "default"
+     bucket written by 管理通道, per-group buckets written by group commands
+
+Runtime master switches (联网 / 看图) live in the same file under "runtime" and
+beat every persona-level setting; 管理通道 can flip them without a restart.
 
 Named persona library: every *.md under DATA_DIR/personas/ is a ready-made
 character. The first "# name" line is its display name, the rest is the prompt.
 Owner switches with "切换人格：<name>" (or "换人设：<name>"), and
-"人格库" lists what is available. The switch is stored per group in the
-overrides file, so it survives restarts and stays scoped to that chat.
+"人格库" lists what is available. In a group the switch is stored per group; in
+the management channel it becomes the DEFAULT persona (every group without its
+own setting). Overrides survive restarts.
 
 Owner: OWNER_QQ is a comma separated list of QQ numbers. Only those accounts can
 change the persona; commands are parsed deterministically (not by the model).
@@ -24,7 +30,9 @@ Env:
   ONEBOT_WS / API_KEY / BASE_URL / MODEL
   BOT_NAME / SYSTEM_PROMPT / REPLY_PROB / MIN_INTERVAL / HISTORY_SIZE
   GROUP_WHITELIST / PERSONAS_FILE / DATA_DIR / PERSONA_DIR / OWNER_QQ
+  PRIVATE_MODE (admin|chat) / ADMIN_REFUSE_TEXT / ADMIN_REFUSE_COOLDOWN
   ENABLE_SEARCH / SEARCH_ON_AT / SEARCH_KEYWORDS
+  ENABLE_VISION / VISION_MODEL / VISION_MAX_IMAGES / VISION_MAX_BYTES
 """
 
 import asyncio
@@ -69,11 +77,21 @@ SEARCH_KEYWORDS = [
 
 OWNER_QQ = {q.strip() for q in os.getenv("OWNER_QQ", "").split(",") if q.strip()}
 
+# --- 私聊 = 管理通道（默认）。admin：纯控制台，不用人设回话；chat：旧行为 ---
+PRIVATE_MODE = os.getenv("PRIVATE_MODE", "admin").strip().lower()
+if PRIVATE_MODE not in ("admin", "chat"):
+    PRIVATE_MODE = "admin"
+ADMIN_REFUSE_TEXT = os.getenv(
+    "ADMIN_REFUSE_TEXT", "这是主人的管理通道，我只在群里聊天。").strip()
+ADMIN_REFUSE_COOLDOWN = float(os.getenv("ADMIN_REFUSE_COOLDOWN", "600"))
+
 # --- vision: read the pictures people post in the group ---
 ENABLE_VISION = os.getenv("ENABLE_VISION", "true").strip().lower() != "false"
 VISION_MODEL = os.getenv("VISION_MODEL", "").strip() or MODEL
 VISION_MAX_IMAGES = int(os.getenv("VISION_MAX_IMAGES", "1"))
 VISION_MAX_BYTES = int(os.getenv("VISION_MAX_BYTES", str(6 * 1024 * 1024)))
+
+START_TS = time.time()
 
 llm = AsyncOpenAI(api_key=API_KEY or "sk-not-configured", base_url=BASE_URL)
 
@@ -215,12 +233,16 @@ def save_overrides(data: dict) -> None:
 
 
 def persona_for(group_id: str) -> dict:
-    """Merge env defaults <- personas.json <- runtime owner overrides."""
+    """Merge env defaults <- personas.json <- runtime overrides (管理通道 / 群指令).
+
+    `group_id` "" means "the default scope": no group layer at all.
+    """
     merged = dict(BASE_PERSONA)
     personas = load_personas()
     overrides = load_overrides()
     layers = [
         personas.get("default") or {},
+        overrides.get("default") or {},
         (personas.get("groups") or {}).get(group_id) or {},
         (overrides.get("groups") or {}).get(group_id) or {},
     ]
@@ -242,6 +264,405 @@ def describe_persona(p: dict) -> str:
     return (f"我现在叫「{p['name']}」，插话概率 {p['reply_prob']:.0%}，"
             f"同群冷却 {p['min_interval']:.0f} 秒，联网 {search}。\n"
             f"设定：{p['prompt'][:120]}")
+
+
+# ---------------------------------------------------------------------------
+# 运行时总开关（管理通道可改，优先级高于人设里的 search / 看图开关）
+# ---------------------------------------------------------------------------
+
+def runtime_setting(name: str):
+    """True/False when the management channel pinned this switch, else None."""
+    value = (load_overrides().get("runtime") or {}).get(name)
+    return value if isinstance(value, bool) else None
+
+
+def search_enabled(persona: dict) -> bool:
+    """管理通道「联网」总开关 > 人设 search > ENABLE_SEARCH。"""
+    override = runtime_setting("search")
+    if override is not None:
+        return override
+    if persona.get("search") is not None:
+        return bool(persona["search"])
+    return ENABLE_SEARCH
+
+
+def vision_enabled() -> bool:
+    override = runtime_setting("vision")
+    return ENABLE_VISION if override is None else override
+
+
+def search_label(persona: dict) -> str:
+    if runtime_setting("search") is not None:
+        return "跟随总开关"
+    if persona.get("search") is None:
+        return "跟随全局"
+    return "开" if persona["search"] else "关"
+
+
+def set_override(bucket: str, key: str | None, patch: dict) -> None:
+    """Write one layer of persona_overrides.json.
+
+    bucket: "default" | "group" | "runtime" (key = group id for "group").
+    A None value deletes that field, and an empty layer is dropped, so the file
+    only ever holds real overrides.
+    """
+    data = dict(load_overrides())
+    groups = {k: dict(v) for k, v in (data.get("groups") or {}).items()}
+    if bucket == "group":
+        target = dict(groups.get(key or "") or {})
+    else:
+        target = dict(data.get(bucket) or {})
+    for name, value in patch.items():
+        if value is None:
+            target.pop(name, None)
+        else:
+            target[name] = value
+    if bucket == "group":
+        if target:
+            groups[key or ""] = target
+        else:
+            groups.pop(key or "", None)
+        data["groups"] = groups
+    elif target:
+        data[bucket] = target
+    else:
+        data.pop(bucket, None)
+    save_overrides(data)
+
+
+def clear_override(bucket: str, key: str | None = None) -> None:
+    data = dict(load_overrides())
+    if bucket == "group":
+        groups = {k: dict(v) for k, v in (data.get("groups") or {}).items()}
+        groups.pop(key or "", None)
+        data["groups"] = groups
+    else:
+        data.pop(bucket, None)
+    save_overrides(data)
+
+
+# ---------------------------------------------------------------------------
+# 管理通道：私聊里的确定性控制台（不经过模型，不按人设说话）
+# ---------------------------------------------------------------------------
+
+ADMIN_HELP = """🛠 千问 · 管理通道
+私聊只做管理，不扮演角色；群里照常按人设聊天。
+
+状态 ｜ 帮助
+人格 / 人格：<描述> / 重置
+改名：<名字>
+活跃点 / 闭嘴
+联网 开|关|跟随 ｜ 看图 开|关|跟随
+人格库 ｜ 切换人格：<名字>
+群列表 ｜ 群 <群号>
+群 <群号> 人格：<描述> ｜ 改名：<名字> ｜ 切换人格：<名字>
+群 <群号> 闭嘴 ｜ 活跃点 ｜ 联网 开|关 ｜ 重置
+
+「重置」= 清掉默认覆盖，回到 personas.json 的设定。"""
+
+ADMIN_STATUS = re.compile(r"^\s*(?:状态|情况|status|/status)\s*$", re.I)
+ADMIN_HELP_RE = re.compile(r"^\s*(?:帮助|指令|help|\?|？|/help|/h)\s*$", re.I)
+ADMIN_GROUPS = re.compile(r"^\s*(?:群列表|有哪些群|/groups)\s*$", re.I)
+ADMIN_GROUP = re.compile(r"^\s*群\s*(\d{5,12})\s*(.*)$", re.S)
+ADMIN_RESET = re.compile(r"^\s*(?:重置|恢复默认|取消覆盖|初始化)\s*$")
+ADMIN_SWITCH = re.compile(
+    r"^\s*(?:切换|换|用|套用|使用)\s*(?:人格|人设)\s*(?:成|为|到)?\s*"
+    r"(?:[:：]|　|\s)\s*(\S{1,30})\s*$")
+ADMIN_LIB = re.compile(
+    r"^\s*(?:人格库|人设库|有哪些人设|有哪些人格|人设列表|/lib)\s*[?？]?\s*$", re.I)
+ADMIN_SEARCH = re.compile(
+    r"^\s*(?:联网|搜索|search)\s*[:：]?\s*(开|关|on|off|跟随|自动|auto|true|false)\s*$",
+    re.I)
+ADMIN_VISION = re.compile(
+    r"^\s*(?:看图|识图|vision)\s*[:：]?\s*(开|关|on|off|跟随|自动|auto|true|false)\s*$",
+    re.I)
+
+_refused_at: dict[str, float] = {}
+
+
+def _onoff(flag: bool) -> str:
+    return "开" if flag else "关"
+
+
+def _flag_of(word: str):
+    """True / False / None(=跟随) from a switch word."""
+    value = word.strip().lower()
+    if value in ("开", "on", "true", "1", "启用"):
+        return True
+    if value in ("关", "off", "false", "0", "关闭"):
+        return False
+    return None
+
+
+def _uptime() -> str:
+    total = int(time.time() - START_TS)
+    hours, rest = divmod(total, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
+
+
+def admin_status() -> str:
+    base = persona_for("")
+    seen = sorted(k.split(":", 1)[1] for k in histories if k.startswith("group:"))
+    overrides = load_overrides()
+    default_ov = overrides.get("default") or {}
+    group_ov = overrides.get("groups") or {}
+    runtime = overrides.get("runtime") or {}
+    library = load_persona_library()
+
+    net = _onoff(search_enabled(base))
+    if runtime.get("search") is not None:
+        net += "（总开关）"
+    eye = _onoff(vision_enabled())
+    if runtime.get("vision") is not None:
+        eye += "（总开关）"
+    return "\n".join([
+        "🛠 千问 · 管理通道",
+        f"模型 {MODEL} ｜ 联网 {net} ｜ 看图 {eye}",
+        f"主人 {','.join(sorted(OWNER_QQ)) or '（未设置）'} ｜ 已运行 {_uptime()}",
+        "",
+        f"默认人设：{base['name']} ｜ 插话 {base['reply_prob']:.0%} ｜ "
+        f"冷却 {base['min_interval']:.0f}s ｜ 联网 {search_label(base)}",
+        f"默认覆盖：{'有' if default_ov else '无'} ｜ 群覆盖：{len(group_ov)} 个",
+        f"人格库：{'、'.join(library) if library else '（空）'}",
+        f"本次见过的群：{'、'.join(seen) if seen else '（暂无）'}",
+    ])
+
+
+def admin_group_status(gid: str) -> str:
+    p = persona_for(gid)
+    pinned = (load_personas().get("groups") or {}).get(gid) or {}
+    runtime_ov = (load_overrides().get("groups") or {}).get(gid) or {}
+    library = load_persona_library()
+    source = ("人格库「" + p["name"] + "」") if p["name"] in library else "自定义 / 默认"
+    return "\n".join([
+        f"群 {gid}",
+        f"名字 {p['name']} ｜ 插话 {p['reply_prob']:.0%} ｜ "
+        f"冷却 {p['min_interval']:.0f}s ｜ 联网 {search_label(p)}",
+        f"来源 {source} ｜ personas.json {'有' if pinned else '无'} ｜ "
+        f"运行期覆盖 {'有' if runtime_ov else '无'}",
+        f"设定：{p['prompt'][:120]}{'…' if len(p['prompt']) > 120 else ''}",
+    ])
+
+
+def admin_switch_persona(scope: str, wanted: str) -> str:
+    """Switch to a persona from the library. scope "" = the DEFAULT persona."""
+    library = load_persona_library()
+    where = "默认" if not scope else f"群 {scope}"
+    target = "default" if not scope else "group"
+    wanted = wanted.strip(" ：:，,。")
+
+    name = match_library_name(library, wanted)
+    if name:
+        prompt = library[name]
+        set_override(target, scope or None, {"name": name, "prompt": prompt})
+        print(f"[bot] admin switched persona for {scope or 'default'}: "
+              f"{name} ({len(prompt)} chars)", flush=True)
+        tail = "对没有单独设定的群生效" if not scope else "只在这个群生效"
+        return f"{where}人设已切到「{name}」（{len(prompt)} 字）\n{tail}"
+
+    if wanted in ("默认", "默认人格", "恢复默认", "default", "千问"):
+        set_override(target, scope or None, {"name": None, "prompt": None})
+        base = persona_for(scope)
+        return f"{where}已回到 personas.json 的「{base['name']}」。"
+
+    # 长文本更可能是「直接给一段人设」，别当成拼错的人格名
+    if len(wanted) >= 6:
+        set_override(target, scope or None, {"prompt": wanted})
+        print(f"[bot] admin set persona description for {scope or 'default'}: "
+              f"{wanted[:60]}", flush=True)
+        return (f"{where}人设已按这句描述更新：{wanted[:60]}"
+                f"{'…' if len(wanted) > 60 else ''}")
+
+    return f"人格库里没有「{wanted}」。现有：{'、'.join(library) or '（空）'}"
+
+
+def admin_group_command(gid: str, rest: str) -> str:
+    if not rest:
+        return admin_group_status(gid)
+    if ADMIN_RESET.match(rest) or CMD_RESET.match(rest):
+        clear_override("group", gid)
+        return "覆盖已清掉。\n" + admin_group_status(gid)
+
+    m = ADMIN_SWITCH.match(rest)
+    if m:
+        return admin_switch_persona(gid, m.group(1))
+
+    m = ADMIN_SEARCH.match(rest)
+    if m:
+        set_override("group", gid, {"search": _flag_of(m.group(1))})
+        return f"群 {gid} 联网：{search_label(persona_for(gid))}"
+
+    m = CMD_SET_PROMPT.match(rest)
+    if m:
+        prompt = m.group(1).strip(" ：:，,")
+        if len(prompt) < 4:
+            return "人格设定太短了，多说点细节我才好演。"
+        set_override("group", gid, {"prompt": prompt})
+        print(f"[bot] admin set persona for group {gid}: {prompt[:60]}", flush=True)
+        return f"群 {gid} 的人设已改：{prompt[:60]}{'…' if len(prompt) > 60 else ''}"
+
+    m = CMD_SET_NAME.match(rest)
+    if m:
+        name = m.group(1).strip()
+        set_override("group", gid, {"name": name})
+        return f"群 {gid} 里我叫「{name}」了。"
+
+    if CMD_MUTE.match(rest):
+        set_override("group", gid, {"reply_prob": 0.0})
+        return f"群 {gid}：不主动插话了，@ 才回。"
+
+    if CMD_ACTIVE.match(rest):
+        set_override("group", gid, {"reply_prob": 0.35, "min_interval": 12})
+        return f"群 {gid}：插话 35%，冷却 12 秒。"
+
+    if CMD_SHOW.match(rest):
+        return admin_group_status(gid)
+
+    return ("这条群指令没看懂。可用：人格：<描述> / 改名：<名字> / 切换人格：<名字> / "
+            "闭嘴 / 活跃点 / 联网 开|关 / 重置")
+
+
+def handle_admin_command(text: str) -> str:
+    """Everything the management channel understands. Always returns a reply."""
+    text = (text or "").strip()
+    if not text:
+        return ADMIN_HELP
+
+    if ADMIN_HELP_RE.match(text):
+        return ADMIN_HELP
+    if ADMIN_STATUS.match(text):
+        return admin_status()
+    if ADMIN_GROUPS.match(text):
+        seen = sorted(k.split(":", 1)[1] for k in histories if k.startswith("group:"))
+        pinned = sorted((load_personas().get("groups") or {}).keys())
+        group_ov = sorted((load_overrides().get("groups") or {}).keys())
+        return "\n".join([
+            f"本次见过的群：{'、'.join(seen) if seen else '（暂无）'}",
+            f"personas.json 单独设定：{'、'.join(pinned) if pinned else '（无）'}",
+            f"运行期覆盖：{'、'.join(group_ov) if group_ov else '（无）'}",
+            "看单个群：群 <群号>",
+        ])
+
+    m = ADMIN_GROUP.match(text)
+    if m:
+        return admin_group_command(m.group(1), m.group(2).strip())
+
+    m = ADMIN_SWITCH.match(text)
+    if m:
+        return admin_switch_persona("", m.group(1))
+
+    if ADMIN_LIB.match(text):
+        library = load_persona_library()
+        if not library:
+            return "人格库是空的。把 .md 丢进 data/personas/ 就会自动出现。"
+        base = persona_for("")
+        return (f"人格库：{'、'.join(library)}\n"
+                f"默认现在是「{base['name']}」，说「切换人格：名字」换。")
+
+    m = ADMIN_SEARCH.match(text)
+    if m:
+        flag = _flag_of(m.group(1))
+        set_override("runtime", None, {"search": flag})
+        now = search_enabled(persona_for(""))
+        extra = "" if flag is not None else "（回到人设设定）"
+        return f"联网总开关：{_onoff(now)}{extra}"
+
+    m = ADMIN_VISION.match(text)
+    if m:
+        flag = _flag_of(m.group(1))
+        set_override("runtime", None, {"vision": flag})
+        extra = "" if flag is not None else "（回到环境变量）"
+        return f"看图总开关：{_onoff(vision_enabled())}{extra}"
+
+    if ADMIN_RESET.match(text) or CMD_RESET.match(text):
+        clear_override("default")
+        base = persona_for("")
+        return f"默认覆盖已清掉，回到 personas.json：「{base['name']}」。"
+
+    m = CMD_SET_PROMPT.match(text)
+    if m:
+        prompt = m.group(1).strip(" ：:，,")
+        if len(prompt) < 4:
+            return "人格设定太短了，多说点细节我才好演。"
+        set_override("default", None, {"prompt": prompt})
+        print(f"[bot] admin set default persona: {prompt[:60]}", flush=True)
+        return (f"默认人设已更新：{prompt[:80]}{'…' if len(prompt) > 80 else ''}\n"
+                "（对没有单独设定的群生效）")
+
+    m = CMD_SET_NAME.match(text)
+    if m:
+        name = m.group(1).strip()
+        set_override("default", None, {"name": name})
+        return f"默认名字改成「{name}」了。"
+
+    if CMD_MUTE.match(text):
+        set_override("default", None, {"reply_prob": 0.0})
+        return "默认：不主动插话了，@ 才回。"
+
+    if CMD_ACTIVE.match(text):
+        set_override("default", None, {"reply_prob": 0.35, "min_interval": 12})
+        return "默认：插话概率 35%，冷却 12 秒。"
+
+    if CMD_SHOW.match(text):
+        return "默认人设：\n" + describe_persona(persona_for(""))
+
+    return "这条我没看懂。发「帮助」看全部指令。"
+
+
+def _chunks(text: str, limit: int) -> list[str]:
+    """Split a console reply so each QQ message stays under the gateway limit."""
+    out: list[str] = []
+    current = ""
+    for line in text.splitlines(True):
+        while len(line) > limit:
+            if current:
+                out.append(current)
+                current = ""
+            out.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            out.append(current)
+            current = line
+        else:
+            current += line
+    if current:
+        out.append(current)
+    return out or [""]
+
+
+async def send_private(ws, uid: str, text: str) -> None:
+    for chunk in _chunks(text, 1500):
+        await send(ws, "send_private_msg", {
+            "user_id": int(uid),
+            "message": [{"type": "text", "data": {"text": chunk}}],
+        })
+
+
+async def handle_admin_private(ws, uid: str, text: str, images: list[str]) -> None:
+    """The management channel: owner = console, anyone else = one polite no."""
+    key = f"private:{uid}"
+    print(f"[bot] <- {key} [admin] {text[:80] or '[图片]'}", flush=True)
+
+    if not is_owner(uid):
+        now = time.time()
+        if now - _refused_at.get(uid, 0.0) >= ADMIN_REFUSE_COOLDOWN:
+            _refused_at[uid] = now
+            await send_private(ws, uid, ADMIN_REFUSE_TEXT)
+            print(f"[bot] -> {key} [refused]: not owner", flush=True)
+        return
+
+    if not text:
+        await send_private(ws, uid, "管理通道只认文字指令，图片我不看。发「帮助」看指令表。")
+        return
+
+    reply = handle_admin_command(text)
+    await send_private(ws, uid, reply)
+    print(f"[bot] -> {key} [admin]: {reply[:100]}", flush=True)
 
 
 def _override_bucket(group_id: str) -> dict:
@@ -402,10 +823,9 @@ async def fetch_image_data_uri(session, url: str) -> str | None:
         return None
 
 
-def wants_web(text: str, mentioned: bool, allow_search=None) -> bool:
-    if allow_search is False:
-        return False
-    if not ENABLE_SEARCH:
+def wants_web(text: str, mentioned: bool, persona: dict) -> bool:
+    """搜不搜由总开关 + 人设的 search 决定；这里只管「这轮要不要搜」。"""
+    if not search_enabled(persona):
         return False
     if mentioned and SEARCH_ON_AT:
         return True
@@ -441,10 +861,10 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
     convo = "\n".join(transcript[-HISTORY_SIZE:])
     system_prompt = persona["prompt"] + (SEARCH_HINT if use_search else "")
 
-    use_vision = bool(images) and ENABLE_VISION
+    use_vision = bool(images) and vision_enabled()
     model = VISION_MODEL if use_vision else MODEL
+    user_content = None          # 无图走纯文本；必须有初值，否则下面会 UnboundLocal
     if use_vision:
-        user_content = None
         parts = [{"type": "text",
                   "text": f"群聊记录：\n{convo}\n\n（最新一条是图片，图在下面）"
                           f"看一下图，用你的口吻接一句，别描述图片，直接像群友那样反应。"}]
@@ -504,7 +924,7 @@ async def handle_event(ws, event: dict) -> None:
         uid = event.get("user_id")
         if uid == self_id:
             return
-        if not plain and (not images or not ENABLE_VISION):
+        if not plain and (not images or not vision_enabled()):
             return
         nickname = (event.get("sender") or {}).get("card") or \
                    (event.get("sender") or {}).get("nickname") or str(uid)
@@ -535,12 +955,20 @@ async def handle_event(ws, event: dict) -> None:
               f"{' (@me)' if mentioned else ''}{f' [图x{len(images)}]' if images else ''}",
               flush=True)
         await decide_and_reply(ws, key, histories[key], force=mentioned,
-                               use_search=wants_web(text, mentioned, persona["search"]),
+                               use_search=wants_web(text, mentioned, persona),
                                persona=persona, images=images)
 
     elif msg_type == "private":
         uid = str(event.get("user_id"))
-        if uid == str(self_id) or not text:
+        if uid == str(self_id):
+            return
+
+        # 默认：私聊 = 主人的管理通道，纯控制台，不扮演、不调模型
+        if PRIVATE_MODE != "chat":
+            await handle_admin_private(ws, uid, text, images)
+            return
+
+        if not text:
             return
         key = f"private:{uid}"
         print(f"[bot] <- {key} {text[:60]}", flush=True)
@@ -548,16 +976,13 @@ async def handle_event(ws, event: dict) -> None:
         if is_owner(uid):
             confirmation = handle_owner_command("__private__", text)
             if confirmation:
-                await send(ws, "send_private_msg", {
-                    "user_id": int(uid),
-                    "message": [{"type": "text", "data": {"text": confirmation}}],
-                })
+                await send_private(ws, uid, confirmation)
                 return
 
         histories.setdefault(key, []).append(f"对方: {text}")
         del histories[key][:-HISTORY_SIZE * 2]
         persona = persona_for("__private__")
-        use_search = wants_web(text, True, persona["search"])
+        use_search = wants_web(text, True, persona)
         try:
             resp = await llm.chat.completions.create(
                 model=MODEL,
@@ -590,13 +1015,19 @@ async def run() -> None:
             async with aiohttp.ClientSession() as session:
                 async with session.ws_connect(WS_URL, heartbeat=30) as ws:
                     print(f"[bot] connected to {WS_URL}", flush=True)
-                    search_desc = ("off" if not ENABLE_SEARCH else
+                    base = persona_for("")
+                    search_desc = ("off" if not search_enabled(base) else
                                    f"on (on_at={SEARCH_ON_AT}, {len(SEARCH_KEYWORDS)} keywords)")
                     print(f"[bot] model={MODEL} search={search_desc} "
                           f"personas={PERSONAS_FILE} "
                           f"owner={','.join(sorted(OWNER_QQ)) or '(none)'} "
-                          f"vision={'on:' + VISION_MODEL if ENABLE_VISION else 'off'}",
+                          f"vision={'on:' + VISION_MODEL if vision_enabled() else 'off'} "
+                          f"private={PRIVATE_MODE}",
                           flush=True)
+                    load_persona_library()
+                    print(f"[bot] 管理通道：主人私聊走控制台（发「帮助」看指令）"
+                          if PRIVATE_MODE == "admin" else
+                          f"[bot] 私聊按人设闲聊（PRIVATE_MODE=chat）", flush=True)
                     backoff = 3
                     await send(ws, "get_login_info", {})
                     async for msg in ws:

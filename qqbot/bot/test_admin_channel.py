@@ -74,7 +74,7 @@ os.environ.update({
 
 import importlib.util  # noqa: E402
 
-SRC = os.environ.get("BOT_SRC") or os.path.join(ROOT, "onebot_bot.merged.py")
+SRC = os.environ.get("BOT_SRC") or os.path.join(ROOT, "onebot_bot.py")
 _spec = importlib.util.spec_from_file_location("onebot_bot_under_test", SRC)
 bot = importlib.util.module_from_spec(_spec)
 sys.modules["onebot_bot_under_test"] = bot
@@ -130,6 +130,13 @@ check("默认人设换成角色甲", bot.persona_for("")["name"] == "角色甲")
 check("提示词来自人格库", "冷淡" in bot.persona_for("")["prompt"])
 check("群里专用覆盖仍优先", bot.persona_for("100000001")["name"] == "角色甲")
 check("群自有 prompt 仍在", "这个群专用" in bot.persona_for("100000001")["prompt"])
+
+print("== 5b. 切换人格：长描述 / 错名字 ==")
+reply = bot.handle_admin_command("切换人格：你是一个嘴硬心软的管家，说话不超过二十个字")
+check("长描述当人设", "人设已按这句描述更新" in reply, reply)
+check("描述已生效", "嘴硬心软" in bot.persona_for("")["prompt"])
+reply = bot.handle_admin_command("群 100000001 切换人格：千千")
+check("短错名被点名", "人格库里没有" in reply, reply)
 
 print("== 6. 联网总开关压过人设 search=false ==")
 check("初始联网=关", bot.search_enabled(bot.persona_for("")) is False)
@@ -198,6 +205,26 @@ async def private_flow():
 
 
 asyncio.run(private_flow())
+
+print("== 12. 纯文字回复不再崩（UnboundLocalError 回归） ==")
+
+
+async def reply_flow():
+    ws = FakeWS()
+
+    async def fake_create(**kwargs):
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(
+            message=types.SimpleNamespace(content="测试回复"))])
+
+    bot.llm.chat.completions.create = fake_create
+    persona = bot.persona_for("100000001")
+    await bot.decide_and_reply(ws, "group:100000001", ["甲: 你好"], True, False, persona)
+    sent = [m["params"]["message"][0]["data"]["text"] for m in ws.sent
+            if m["action"] == "send_group_msg"]
+    check("无图也能回复", sent == ["测试回复"], ws.sent)
+
+
+asyncio.run(reply_flow())
 
 print()
 if FAILS:
