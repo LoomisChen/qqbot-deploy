@@ -47,16 +47,31 @@ python rc.py --script-file qqbot\remote\health.sh
 - 阿里云 AK：从 `%USERPROFILE%\.workbench\config.json` 读取（`rc.py` 内部完成，不写在仓库里）
 - 目标机上的 `/opt/qqbot-bot/`（首次部署见 `qqbot/STATUS.md` 的初始化记录）
 
-## 密钥怎么管
+## 密钥与人设怎么管
 
-**仓库里没有任何真实密钥。** `.gitignore` 已经挡住 `.env`、`.env.group`、`data/`、`secrets/`。
+**仓库里没有任何真实密钥，也没有任何人设卡内容。** 全部走「私有配置文件 + 脱敏示例」：
 
-线上密钥只存在于两处：
+| 内容 | 私有文件（已忽略） | 入库示例 |
+|---|---|---|
+| 大模型 Key、OWNER_QQ、插话概率 | `qqbot/bot/.env.group` | `qqbot/bot/.env.group.example` |
+| 默认人设 / 分群覆盖 | `qqbot/config/personas.json` | `qqbot/config.example/personas.json` |
+| 人设卡库 | `qqbot/config/personas/*.md` | `qqbot/config.example/personas/*.md` |
+| 运行时状态（群号、主人改过的覆盖） | 服务器 `/opt/qqbot-bot/data/` | —— （`qqbot/data/` 已忽略） |
 
-1. 服务器 `/opt/qqbot-bot/.env.group`（`chmod 600`）
-2. 本机同名文件（部署时上传用，不入库）
+首次拉起：
 
-模板：`qqbot/bot/.env.group.example`。新机器初始化时 `cp .env.group.example .env.group` 再填值。
+```powershell
+Copy-Item -Recurse qqbot\config.example qqbot\config
+Copy-Item qqbot\bot\.env.group.example qqbot\bot\.env.group   # 然后填值
+powershell -File qqbot\deploy.ps1
+```
+
+`.gitignore` 挡住的关键项：`.env*`、`qqbot/config/`、`qqbot/data/`、`secrets/`、`*.key`、`*.pem`。
+提交前自查（应无输出）：
+
+```powershell
+.tools\mingit\cmd\git.exe grep -I -n -E "sk-[A-Za-z0-9]{20,}|LTAI[0-9A-Za-z]{10,}" --
+```
 
 > 百炼 Key 带 IP 白名单，只允许 `198.51.100.7` 调用；换机器要先去控制台加白名单。
 

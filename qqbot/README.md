@@ -64,16 +64,39 @@ cd /opt/qqbot-bot && docker compose -f docker-compose.group.yml up -d --force-re
 ```
 bot/
   onebot_bot.py              群聊大脑（单文件，无框架）
-  personas.json              默认人设 + 分群人设（热重载）
-  docker-compose.group.yml   大脑容器编排（挂载上面两个文件 + data/）
-  .env.group.example         配置模板（真实 .env.group 不入库）
+  docker-compose.group.yml   大脑容器编排（挂载 personas.json 与 data/）
+  .env.group.example         密钥/参数模板（真实 .env.group 不入库）
   bot.py / setup.sh / Dockerfile   早期的「官方 QQ Bot」方案，已弃用但保留
+config/                      ★ 私有配置（已被 .gitignore 忽略）
+  personas.json              默认人设 + 分群覆盖
+  personas/*.md              人设卡库，文件名即人格名
+config.example/              ★ 可入库的脱敏示例（复制成 config/ 用）
 waylay/
   docker-compose.yml         协议端编排（镜像自带 src，不要覆盖）
 remote/                      远端诊断/运维脚本，全部可直接在服务器上 sh 执行
 STATUS.md                    ★ 现场状态 + 踩坑记录
-deploy.ps1                   一键部署（本机运行）
+deploy.ps1                   一键部署（本机运行，会把 config/ 一起上传）
 ```
+
+## 配置怎么管（密钥 / 人设 / 群号都不入库）
+
+| 内容 | 放在哪 | 是否入库 |
+|---|---|---|
+| 百炼 Key、OWNER_QQ、插话概率 | `bot/.env.group` | ❌ 只留 `.env.group.example` |
+| 默认人设、分群覆盖 | `config/personas.json` | ❌ 只留 `config.example/personas.json` |
+| 人设卡库（`切换人格：<名字>`） | `config/personas/*.md` | ❌ 只留 `config.example/personas/` |
+| 运行时状态（主人改过的覆盖、群号） | 服务器 `/opt/qqbot-bot/data/` | ❌ `qqbot/data/` 已忽略 |
+
+首次拉下仓库后：
+
+```powershell
+Copy-Item -Recurse qqbot\config.example qqbot\config            # 人设配置
+Copy-Item qqbot\bot\.env.group.example qqbot\bot\.env.group     # 密钥模板，然后填值
+powershell -File qqbot\deploy.ps1
+```
+
+部署脚本会把 `config/personas.json` 上传成 `/opt/qqbot-bot/personas.json`，
+把 `config/personas/*.md` 上传到 `/opt/qqbot-bot/data/personas/`。
 
 ## 坑（务必先读 STATUS.md）
 

@@ -32,12 +32,35 @@ foreach ($p in @($python, $rc, $gen)) {
     if (-not (Test-Path $p)) { throw "missing dependency: $p" }
 }
 
+$configDir = Join-Path $qqbot "config"
+$personasPath = Join-Path $configDir "personas.json"
+if (-not (Test-Path $personasPath)) {
+    $legacy = Join-Path $qqbot "bot\personas.json"
+    if (Test-Path $legacy) {
+        $personasPath = $legacy
+        Write-Host "WARN: using legacy qqbot\bot\personas.json - move it to qqbot\config\personas.json" -ForegroundColor Yellow
+    } else {
+        throw "no personas.json found - copy qqbot\config.example to qqbot\config first"
+    }
+}
+
 $manifest = @(
     @{ local = Join-Path $qqbot "bot\onebot_bot.py";            remote = "/opt/qqbot-bot/onebot_bot.py";            mode = "644" },
-    @{ local = Join-Path $qqbot "bot\personas.json";            remote = "/opt/qqbot-bot/personas.json";            mode = "644" },
+    @{ local = $personasPath;                                   remote = "/opt/qqbot-bot/personas.json";            mode = "644" },
     @{ local = Join-Path $qqbot "bot\docker-compose.group.yml"; remote = "/opt/qqbot-bot/docker-compose.group.yml"; mode = "644" },
     @{ local = Join-Path $qqbot "waylay\docker-compose.yml";    remote = "/opt/qqbot-bot/docker-compose.waylay.yml"; mode = "644" }
 )
+
+# persona cards: qqbot\config\personas\*.md -> /opt/qqbot-bot/data/personas/
+$cards = @()
+$cardsDir = Join-Path $configDir "personas"
+if (Test-Path $cardsDir) {
+    $cards = @(Get-ChildItem $cardsDir -Filter *.md -File)
+    foreach ($card in $cards) {
+        $manifest += @{ local = $card.FullName; remote = "/opt/qqbot-bot/data/personas/$($card.Name)"; mode = "644" }
+    }
+}
+Write-Host ("==> personas: " + (Split-Path $personasPath -Leaf) + "; cards: " + $cards.Count) -ForegroundColor Cyan
 if ($IncludeEnvGroup) {
     $envGroup = Join-Path $qqbot "bot\.env.group"
     if (-not (Test-Path $envGroup)) { throw "no $envGroup - copy .env.group.example and fill it first" }
