@@ -31,6 +31,8 @@ Env:
   BOT_NAME / SYSTEM_PROMPT / REPLY_PROB / MIN_INTERVAL / HISTORY_SIZE
   GROUP_WHITELIST / PERSONAS_FILE / DATA_DIR / PERSONA_DIR / OWNER_QQ
   PRIVATE_MODE (admin|chat) / ADMIN_REFUSE_TEXT / ADMIN_REFUSE_COOLDOWN
+  AUTO_JOIN (owner|all|off) — 谁的加群邀请自动同意
+  AGENT_URL / AGENT_ENABLED / AGENT_TIMEOUT — 云端 dsh-agent
   ENABLE_SEARCH / SEARCH_ON_AT / SEARCH_KEYWORDS
   ENABLE_VISION / VISION_MODEL / VISION_MAX_IMAGES / VISION_MAX_BYTES
 """
@@ -93,6 +95,10 @@ AGENT_SESSION_FILE = os.path.join(DATA_DIR, "agent_session.json")
 AGENT_OUTBOX = os.path.join(DATA_DIR, "agent_outbox")
 CURRENT_WS = None
 LAST_RUN_ID = ""
+
+# --- 加群邀请：谁发起的邀请可以自动同意 ---
+AUTO_JOIN = os.getenv("AUTO_JOIN", "owner").strip().lower()   # owner | all | off
+INVITES_FILE = os.path.join(DATA_DIR, "invites.json")
 
 # --- vision: read the pictures people post in the group ---
 ENABLE_VISION = os.getenv("ENABLE_VISION", "true").strip().lower() != "false"
@@ -380,6 +386,10 @@ ADMIN_HELP = """🛠 千问 · 管理通道
 云端 agent
 跑 <任务> ｜ 继续 <补充> ｜ 任务 ｜ 结果 [编号] ｜ 停 [编号]
 
+加群
+邀请列表 ｜ 同意 [群号] ｜ 拒绝 [群号] ｜ 加群 <群号>
+（大号把「邀请你加入群聊」卡片发给我 → 我直接加；别人邀请会先问你）
+
 「重置」= 清掉默认覆盖，回到 personas.json 的设定。"""
 
 ADMIN_STATUS = re.compile(r"^\s*(?:状态|情况|status|/status)\s*$", re.I)
@@ -599,6 +609,19 @@ def handle_admin_command(text: str) -> str:
     if m:
         return AgentAction("stop", m.group(1))
 
+    # 加群邀请
+    if ADMIN_INVITES.match(text):
+        return AgentAction("invites")
+    m = ADMIN_JOIN.match(text)
+    if m:
+        return AgentAction("join", m.group(1) or "")
+    m = ADMIN_ACCEPT.match(text)
+    if m:
+        return AgentAction("accept", m.group(1) or "")
+    m = ADMIN_REJECT.match(text)
+    if m:
+        return AgentAction("reject", m.group(1) or "")
+
     m = ADMIN_SWITCH.match(text)
     if m:
         return admin_switch_persona("", m.group(1))
@@ -709,8 +732,11 @@ async def handle_admin_private(ws, uid: str, text: str, images: list[str]) -> No
 
     reply = handle_admin_command(text)
     if isinstance(reply, AgentAction):
-        await run_agent_action(ws, uid, reply)
-        print(f"[bot] -> {key} [agent:{reply.kind}] {reply.arg[:60]}", flush=True)
+        if reply.kind in ("accept", "reject", "invites", "join"):
+            await run_invite_action(ws, uid, reply)
+        else:
+            await run_agent_action(ws, uid, reply)
+        print(f"[bot] -> {key} [{reply.kind}] {reply.arg[:60]}", flush=True)
         return
     await send_private(ws, uid, reply)
     print(f"[bot] -> {key} [admin]: {reply[:100]}", flush=True)
@@ -920,6 +946,234 @@ async def run_agent_action(ws, uid: str, action: AgentAction) -> None:
         await send_private(ws, uid, f"⏹ 让 #{rid} 停了。" if d.get("stopped")
                            else f"#{rid} 已经结束了，没在跑。")
         return
+
+
+# ---------------------------------------------------------------------------
+# 加群邀请：waylay 把 NTQQ 的群通知翻成 OneBot request 事件
+#   {"post_type":"request","request_type":"group","sub_type":"invite",
+#    "group_id":…, "user_id":邀请人, "flag":"seq|groupCode|type"}
+# 同意 = set_group_add_request(flag, approve=true)
+# ---------------------------------------------------------------------------
+
+ADMIN_INVITES = re.compile(r"^\s*(?:邀请列表|群邀请|邀请|待处理邀请|/invites)\s*[?？]?\s*$", re.I)
+ADMIN_ACCEPT = re.compile(r"^\s*(?:同意|接受|通过|/accept)\s*[:：]?\s*(\d{5,12})?\s*$", re.I)
+ADMIN_REJECT = re.compile(r"^\s*(?:拒绝|不同意|/reject)\s*[:：]?\s*(\d{5,12})?\s*$", re.I)
+ADMIN_JOIN = re.compile(r"^\s*(?:加群|进群|加入群|/join)\s*[:：]?\s*(\d{5,12})?\s*$", re.I)
+
+_pending_rpc: dict[str, asyncio.Future] = {}
+
+
+async def rpc(ws, action: str, params: dict, timeout: float = 15.0):
+    """Send an OneBot action and wait for its echo response (None on timeout)."""
+    echo = f"rpc-{time.time():.3f}-{random.randint(1000, 9999)}"
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+    _pending_rpc[echo] = fut
+    try:
+        await ws.send_str(json.dumps(
+            {"action": action, "params": params, "echo": echo}, ensure_ascii=False))
+        return await asyncio.wait_for(fut, timeout)
+    except Exception as exc:
+        print(f"[bot] rpc {action} failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
+    finally:
+        _pending_rpc.pop(echo, None)
+
+
+def extract_invite_card(message) -> str:
+    """Pull the group code out of a QQ '邀请你加入群聊' JSON card."""
+    for seg in message or []:
+        if not isinstance(seg, dict) or seg.get("type") != "json":
+            continue
+        raw = (seg.get("data") or {}).get("data")
+        if not isinstance(raw, str):
+            continue
+        if "invite_join" not in raw and "qun.invite" not in raw:
+            continue
+        m = re.search(r"groupcode=(\d{5,12})", raw) \
+            or re.search(r'"groupcode"\s*:\s*"?(\d{5,12})', raw) \
+            or re.search(r'groupcode\\?"\s*:\s*\\?"?(\d{5,12})', raw)
+        if m:
+            print(f"[bot] invite card -> group {m.group(1)}", flush=True)
+            return m.group(1)
+        print(f"[bot] invite card without groupcode: {raw[:200]}", flush=True)
+    return ""
+
+
+def join_result_text(group_code: str, resp) -> str:
+    """Turn the kernel's joinGroup reply into something a phone can read."""
+    data = (resp or {}).get("data") or {}
+    if (resp or {}).get("retcode") not in (0, None):
+        return f"❌ 加群失败：{(resp or {}).get('msg') or '未知错误'}"
+    result = data.get("result") if isinstance(data, dict) else None
+    code = None
+    verify = {}
+    if isinstance(result, dict):
+        code = result.get("result")
+        verify = result.get("verifyInfo") or {}
+    if code == 0:
+        return f"✅ 已加入群 {group_code}。"
+    if code == 1:
+        return (f"📨 已提交加入「{group_code}」的申请，等群管理同意（这个群需要审批）。\n"
+                f"进了群我就按人设聊天。")
+    if verify.get("url"):
+        return f"🔐 群 {group_code} 需要验证，去这个地址处理：{verify['url']}"
+    return f"⚠️ 加群结果：{json.dumps(result, ensure_ascii=False)[:200]}"
+
+
+async def kernel_join(ws, group_code: str) -> str:
+    """Ask NTQQ to join a group (the waylay patch exposes __call)."""
+    resp = await rpc(ws, "__call", {
+        "service": "GroupService",
+        "method": "joinGroup",
+        "args": [{"groupCode": str(group_code)}],
+    }, timeout=20)
+    print(f"[bot] joinGroup {group_code} -> {json.dumps(resp, ensure_ascii=False)[:300] if resp else 'no reply'}",
+          flush=True)
+    return join_result_text(group_code, resp)
+
+
+async def handle_invite_card(ws, uid: str, group_code: str) -> None:
+    text = await kernel_join(ws, group_code)
+    await send_private(ws, uid, text)
+
+
+def load_invites() -> dict:
+    try:
+        with open(INVITES_FILE, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_invites(data: dict) -> None:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        tmp = INVITES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+        os.replace(tmp, INVITES_FILE)
+    except Exception as exc:
+        print(f"[bot] invites write failed: {exc}", flush=True)
+
+
+def remember_invite(group_id: str, item: dict) -> None:
+    data = load_invites()
+    data[group_id] = item
+    _write_invites(data)
+
+
+def drop_invite(group_id: str) -> None:
+    data = load_invites()
+    if data.pop(group_id, None) is not None:
+        _write_invites(data)
+
+
+def owner_id() -> str:
+    return sorted(OWNER_QQ)[0] if OWNER_QQ else ""
+
+
+async def notify_owner(text: str) -> None:
+    uid = owner_id()
+    if not uid:
+        return
+    await outbox_put(uid, text)
+    await flush_outbox()
+
+
+async def approve_invite(ws, group_id: str, approve: bool = True) -> bool:
+    item = load_invites().get(str(group_id))
+    if not item or not item.get("flag"):
+        return False
+    await send(ws, "set_group_add_request", {
+        "flag": item["flag"],
+        "sub_type": item.get("sub") or "invite",
+        "approve": bool(approve),
+    })
+    drop_invite(str(group_id))
+    print(f"[bot] invite {group_id} {'approved' if approve else 'rejected'} "
+          f"(inviter {item.get('inviter')}, flag {item.get('flag')})", flush=True)
+    return True
+
+
+async def handle_request(ws, event: dict) -> None:
+    """加群邀请 / 入群申请 / 好友申请。"""
+    rtype = str(event.get("request_type") or "")
+    sub = str(event.get("sub_type") or "")
+    group_id = str(event.get("group_id") or "")
+    uid = str(event.get("user_id") or "")
+    flag = str(event.get("flag") or "")
+    comment = str(event.get("comment") or "")
+
+    if rtype == "group" and sub in ("invite", "add") and group_id and flag:
+        remember_invite(group_id, {
+            "flag": flag, "sub": sub, "inviter": uid,
+            "comment": comment[:120], "at": int(time.time()),
+        })
+        what = "入群申请" if sub == "add" else "加群邀请"
+        if AUTO_JOIN == "all" or (AUTO_JOIN == "owner" and is_owner(uid)):
+            text = await kernel_join(ws, group_id)
+            drop_invite(group_id)
+            await notify_owner(f"{text}\n（{what}，来自 {uid}）")
+            print(f"[bot] auto-join {sub} group {group_id} by {uid}", flush=True)
+        else:
+            what2 = "申请进群" if sub == "add" else "邀我进群"
+            await notify_owner(f"📨 有人{what2}：群 {group_id}（{uid} {comment[:40]}）\n"
+                               f"回「加群 {group_id}」我就去，「拒绝 {group_id}」拒绝。")
+            print(f"[bot] pending {sub} for group {group_id} by {uid}", flush=True)
+        return
+
+    if rtype == "friend":
+        print(f"[bot] friend request from {uid} ({comment[:40]})", flush=True)
+        if is_owner(uid):
+            await send(ws, "set_friend_add_request", {"flag": flag, "approve": True})
+            await notify_owner(f"✅ 已同意好友申请：{uid}")
+
+
+async def run_invite_action(ws, uid: str, action) -> None:
+    invites = load_invites()
+    if action.kind == "invites":
+        if not invites:
+            await send_private(ws, uid, "没有待处理的加群邀请。")
+            return
+        lines = ["待处理的加群邀请："]
+        for gid, item in invites.items():
+            kind = "入群申请" if item.get("sub") == "add" else "邀请"
+            lines.append(f"• 群 {gid}（{kind}，邀请人 {item.get('inviter')}）")
+        lines.append("加群：加群 <群号> ｜ 拒绝：拒绝 <群号>")
+        await send_private(ws, uid, "\n".join(lines))
+        return
+
+    if action.kind == "join":
+        gid = action.arg or next(iter(invites), "")
+        if not gid:
+            await send_private(ws, uid, "要加哪个群？用法：加群 <群号>")
+            return
+        text = await kernel_join(ws, gid)
+        if "❌" in text:                       # 内核这条路不行时退回老接口
+            await approve_invite(ws, gid, True)
+            text += "\n（已改走旧的 set_group_add_request，可能无效）"
+        drop_invite(gid)
+        await send_private(ws, uid, text)
+        return
+
+    approve = action.kind == "accept"
+    targets = [action.arg] if action.arg else list(invites)
+    if not targets:
+        await send_private(ws, uid, "没有待处理的邀请。对方在群里/私聊邀请我之后我再同意。")
+        return
+
+    done, missing = [], []
+    for gid in targets:
+        ok = await approve_invite(ws, gid, approve)
+        (done if ok else missing).append(gid)
+    parts = []
+    if done:
+        parts.append(("✅ 已同意：" if approve else "⛔ 已拒绝：") + "、".join(done))
+    if missing:
+        parts.append("没有这个群的待处理邀请：" + "、".join(missing))
+    await send_private(ws, uid, "\n".join(parts))
 
 
 def _override_bucket(group_id: str) -> dict:
@@ -1135,11 +1389,19 @@ def effort_kwargs(persona: dict) -> dict:
     return {"reasoning_effort": effort} if effort else {}
 
 
-# 高辨识度但容易泛滥的词：最近几条里出现过就临时禁掉，靠引擎压密度而不是靠提示词
+# 高辨识度但容易泛滥的词：最近几条里出现过就临时禁用，靠引擎压密度而不是靠提示词
 REPETITION_GUARDS = (
     ("奶茶", ("奶茶",), 5),
     ("团购券", ("团购", "券", "比价"), 5),
+    ("哼", ("哼",), 4),
+    ("本小姐", ("本小姐",), 5),
 )
+GUARD_ADVICE = {
+    "奶茶": "这次别提奶茶",
+    "团购券": "这次别提团购券，也别和奶茶放一句",
+    "哼": "这次不要用「哼」开头或收尾",
+    "本小姐": "这次用「我」自称，别用「本小姐」",
+}
 
 
 def avoid_hint(key: str) -> str:
@@ -1147,15 +1409,15 @@ def avoid_hint(key: str) -> str:
     recent = recent_replies.get(key) or []
     if not recent:
         return ""
-    banned = []
+    parts = []
     for label, tokens, window in REPETITION_GUARDS:
         tail = recent[-window:]
         if any(any(tok in reply for tok in tokens) for reply in tail):
-            banned.append(label)
-    if not banned:
+            parts.append(GUARD_ADVICE.get(label) or f"不要出现「{label}」")
+    if not parts:
         return ""
-    return (f"（最近你已经聊到过{'、'.join(banned)}，这次换个话题角度，"
-            f"不要出现这些词；也不要把奶茶和团购券放进同一句里。）")
+    return ("（最近你反复用了同样的口癖：" + "；".join(parts)
+            + "。换成别的说法。）")
 
 
 def remember_reply(key: str, answer: str) -> None:
@@ -1256,7 +1518,11 @@ async def decide_and_reply(ws, key: str, transcript: list[str], force: bool,
 
 
 async def handle_event(ws, event: dict) -> None:
-    if event.get("post_type") != "message":
+    post_type = event.get("post_type")
+    if post_type == "request":
+        await handle_request(ws, event)
+        return
+    if post_type != "message":
         return
 
     msg_type = event.get("message_type")
@@ -1311,6 +1577,14 @@ async def handle_event(ws, event: dict) -> None:
 
         # 默认：私聊 = 主人的管理通道，纯控制台，不扮演、不调模型
         if PRIVATE_MODE != "chat":
+            card_group = extract_invite_card(event.get("message")) if is_owner(uid) else ""
+            if card_group:
+                await handle_invite_card(ws, uid, card_group)
+                return
+            if not text:
+                # 卡片/链接/分享群这类消息没有文本，把原始段打出来方便排查
+                print(f"[bot] <- private:{uid} [raw] "
+                      f"{json.dumps(event.get('message'), ensure_ascii=False)[:400]}", flush=True)
             await handle_admin_private(ws, uid, text, images)
             return
 
@@ -1410,6 +1684,10 @@ async def run() -> None:
                             continue
                         if data.get("post_type"):
                             await handle_event(ws, data)
+                        elif str(data.get("echo") or "") in _pending_rpc:
+                            fut = _pending_rpc.get(str(data.get("echo")))
+                            if fut is not None and not fut.done():
+                                fut.set_result(data)
                         elif data.get("retcode") == 0 and \
                                 (data.get("data") or {}).get("user_id"):
                             self_id = int(data["data"]["user_id"])
