@@ -12,12 +12,15 @@ qqbot/config/                 ← 私有，不进 git
    ├─ 角色A.md
    └─ 角色B.md
 
-qqbot/config.example/         ← 可入库示例
-├─ personas.json
+qqbot/config.example/         ← 可入库示例（不含任何个人信息）
+├─ personas.json              ← 默认人设 = 公开二创角色「千问大小姐」
 └─ personas/
-   ├─ assistant.md
-   └─ snarker.md
+   ├─ 千问大小姐.md            ← 同一个人设的卡片版（切换人格：千问大小姐）
+   └─ assistant.md            ← 最小骨架模板（自己写卡时照抄）
 ```
+
+> 示例用的是**公开二创角色「千问大小姐」**（源自 B 站 UP主「小伙伴Ko」的角色曲《千问帮我》），
+> 属于网络公有梗，不含用户个人信息，可以直接当模板改。
 
 ## 人设卡格式
 
