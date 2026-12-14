@@ -1,0 +1,22 @@
+qqbot-deploy
+Copyright 2026 LoomisChen
+
+本仓库以 Apache License 2.0 授权，全文见 LICENSE。
+
+## 第三方组件说明
+
+本仓库**不包含任何第三方源代码副本**（no vendored code）。运行时依赖如下，均以独立进程/容器或
+pip/npm 包的形式使用，未做修改与再分发：
+
+| 组件 | 用途 | 许可 |
+|---|---|---|
+| [waylay-qq-bridge](https://github.com/Micuks/waylay-qq-bridge) | 无头 NTQQ + OneBot v11 协议端（以 Docker 镜像 `micuks/waylay` 使用） | Apache-2.0 |
+| [OneBot 11 标准](https://github.com/botuniverse/onebot-11) | 协议接口（本仓库自行实现客户端，未复制其文档） | 该仓库未声明许可证 |
+| [qwen-agent](https://github.com/QwenLM/Qwen-Agent) | 早期 WebUI 方案（pip 依赖） | Apache-2.0 |
+| [openai-python](https://github.com/openai/openai-python) / [aiohttp](https://github.com/aio-libs/aiohttp) | API 客户端与 HTTP | Apache-2.0 |
+| [node ws](https://github.com/websockets/ws) | agent 服务用 WebSocket（镜像内依赖） | MIT |
+
+## 内容说明
+
+仓库中的示例人设「千问大小姐」是对网络公开二创梗的**文字描述**，非官方素材，也不含任何个人
+信息；真实部署配置（人设卡、群号、密钥）不在本仓库中。

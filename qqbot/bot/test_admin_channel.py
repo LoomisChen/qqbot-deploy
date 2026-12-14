@@ -1,14 +1,17 @@
-"""Offline checks for the 管理通道 (private management channel).
+"""Offline checks for the management channel, the cloud agent and group invites.
 
 Runs the bot module with aiohttp/openai stubbed out, in a throwaway DATA_DIR,
-so the command parser / persona layering can be tested without QQ or an LLM.
+so the parsers / persona layering / invite flow can be tested without QQ or an
+LLM. Nothing here touches the network: agent calls fail fast and are asserted
+as such.
 """
 
 import asyncio
+import importlib.util
 import json
 import os
+import shutil
 import sys
-import tempfile
 import types
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -18,15 +21,6 @@ sys.path.insert(0, ROOT)
 aiohttp = types.ModuleType("aiohttp")
 aiohttp.ClientSession = object
 aiohttp.WSMsgType = types.SimpleNamespace(TEXT="TEXT")
-
-
-class _FakeResp:
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
 
 openai = types.ModuleType("openai")
 
@@ -41,8 +35,6 @@ openai.AsyncOpenAI = _AsyncOpenAI
 
 sys.modules["aiohttp"] = aiohttp
 sys.modules["openai"] = openai
-
-import shutil
 
 tmp = os.path.join(ROOT, "_test_tmp", "case")
 shutil.rmtree(tmp, ignore_errors=True)
@@ -72,8 +64,6 @@ os.environ.update({
     "PRIVATE_MODE": "admin",
 })
 
-import importlib.util  # noqa: E402
-
 SRC = os.environ.get("BOT_SRC") or os.path.join(ROOT, "onebot_bot.py")
 _spec = importlib.util.spec_from_file_location("onebot_bot_under_test", SRC)
 bot = importlib.util.module_from_spec(_spec)
@@ -100,8 +90,9 @@ def overrides():
 print("== 1. 帮助 / 状态 ==")
 help_text = bot.handle_admin_command("帮助")
 check("帮助含群指令", "群 <群号>" in help_text and "管理通道" in help_text)
+check("帮助含跑任务", "跑 <任务>" in help_text)
 status = bot.handle_admin_command("状态")
-check("状态含主人", "100000001" in status)
+check("状态含主人", bot.owner_id() in status)
 check("状态含默认人设", "千问" in status)
 check("状态含人格库", "角色甲" in status)
 
@@ -174,7 +165,6 @@ check("群状态含群号", "100000001" in reply and "插话" in reply)
 reply = bot.handle_admin_command("群列表")
 check("群列表可用", "personas.json" in reply)
 
-
 print("== 11. 私聊入口（主人 / 非主人） ==")
 
 
@@ -185,23 +175,28 @@ class FakeWS:
     async def send_str(self, payload):
         self.sent.append(json.loads(payload))
 
+    def actions(self):
+        return [m.get("action") for m in self.sent]
+
+    def texts(self):
+        return [m["params"]["message"][0]["data"]["text"] for m in self.sent
+                if m.get("action") == "send_private_msg"]
+
 
 async def private_flow():
     ws = FakeWS()
-    await bot.handle_admin_private(ws, "100000001", "状态", [])
-    owner_msgs = [m["params"]["message"][0]["data"]["text"] for m in ws.sent]
-    check("主人收到状态", len(owner_msgs) == 1 and "管理通道" in owner_msgs[0])
+    await bot.handle_admin_private(ws, bot.owner_id(), "状态", [])
+    check("主人收到状态", len(ws.texts()) == 1 and "管理通道" in ws.texts()[0])
 
     ws2 = FakeWS()
     await bot.handle_admin_private(ws2, "10001", "在吗", [])
-    refused = [m["params"]["message"][0]["data"]["text"] for m in ws2.sent]
-    check("非主人被拒", refused and "主人" in refused[0], refused)
+    check("非主人被拒", ws2.texts() and "主人" in ws2.texts()[0], ws2.texts())
     await bot.handle_admin_private(ws2, "10001", "在吗", [])
     check("拒绝有冷却", len(ws2.sent) == 1, len(ws2.sent))
 
     ws3 = FakeWS()
-    await bot.handle_admin_private(ws3, "100000001", "", ["http://x/y.jpg"])
-    check("图片不当指令", "文字指令" in ws3.sent[0]["params"]["message"][0]["data"]["text"])
+    await bot.handle_admin_private(ws3, bot.owner_id(), "", ["http://x/y.jpg"])
+    check("图片不当指令", "文字指令" in ws3.texts()[0])
 
 
 asyncio.run(private_flow())
@@ -217,11 +212,11 @@ async def reply_flow():
             message=types.SimpleNamespace(content="测试回复"))])
 
     bot.llm.chat.completions.create = fake_create
-    persona = bot.persona_for("100000001")
-    await bot.decide_and_reply(ws, "group:100000001", ["甲: 你好"], True, False, persona)
+    await bot.decide_and_reply(ws, "group:100000001", ["甲: 你好"], True, False,
+                               bot.persona_for("100000001"))
     sent = [m["params"]["message"][0]["data"]["text"] for m in ws.sent
-            if m["action"] == "send_group_msg"]
-    check("无图也能回复", sent == ["测试回复"], ws.sent)
+            if m.get("action") == "send_group_msg"]
+    check("无图也能回复", sent == ["测试回复"], sent)
 
 
 asyncio.run(reply_flow())
@@ -236,34 +231,103 @@ check("任务 -> list", getattr(bot.handle_admin_command("任务"), "kind", None
 r = bot.handle_admin_command("结果 r3")
 check("结果 r3", getattr(r, "kind", None) == "result" and r.arg == "r3", r)
 check("停 r3", getattr(bot.handle_admin_command("停 r3"), "kind", None) == "stop")
-check("帮助含跑", "跑 <任务>" in bot.handle_admin_command("帮助"))
 
 print("== 14. agent 结果出箱（断线不丢） ==")
 
 
 async def outbox_flow():
-    class W:
-        def __init__(self):
-            self.sent = []
-
-        async def send_str(self, payload):
-            self.sent.append(json.loads(payload))
-
-    w = W()
-    await bot.outbox_put("100000009", "结果文本")
+    w = FakeWS()
+    await bot.outbox_put(bot.owner_id(), "结果文本")
     bot.CURRENT_WS = w
     await bot.flush_outbox()
-    check("出箱送达", len(w.sent) == 1 and "结果文本" in w.sent[0]["params"]["message"][0]["data"]["text"])
+    check("出箱送达", w.texts() and "结果文本" in w.texts()[0])
     check("出箱清空", not os.listdir(bot.AGENT_OUTBOX))
 
-    # 没起 agent 服务时，「跑」要给出明确提示而不是静默失败
-    w2 = W()
-    await bot.run_agent_action(w2, "100000009", bot.AgentAction("run", "看看日志"))
-    text = w2.sent[0]["params"]["message"][0]["data"]["text"] if w2.sent else ""
+    w2 = FakeWS()
+    await bot.run_agent_action(w2, bot.owner_id(), bot.AgentAction("run", "看看日志"))
+    text = w2.texts()[0] if w2.texts() else ""
     check("agent 离线有提示", "没响应" in text, text[:80])
 
 
 asyncio.run(outbox_flow())
+
+print("== 15. 加群：邀请事件 / 邀请卡片 / 手动加群 ==")
+OWNER = bot.owner_id()
+RPC_CALLS = []
+
+
+async def fake_rpc(ws, action, params, timeout=15.0):
+    RPC_CALLS.append((action, params))
+    return {"status": "ok", "retcode": 0,
+            "data": {"errCode": 0, "errMsg": "",
+                     "result": {"result": 1, "verifyInfo": {"type": 0, "url": ""}}}}
+
+
+bot.rpc = fake_rpc
+
+
+def invite_event(uid, gid=111222333, flag="seq1|111222333|2", sub="invite"):
+    return {"post_type": "request", "request_type": "group", "sub_type": sub,
+            "group_id": gid, "user_id": uid, "comment": "来玩", "flag": flag}
+
+
+def invite_card(gid=100000003):
+    payload = json.dumps({
+        "app": "com.tencent.tuwen.lua", "prompt": "[链接]邀请你加入群聊", "bizsrc": "qun.invite",
+        "meta": {"news": {"desc": "邀请你加入群聊", "jumpUrl":
+                          f"mqqapi://group/invite_join?src_type=internal&version=1"
+                          f"&groupcode={gid}&msgseq=1797147915284588&senderuin=100000001"}},
+    }, ensure_ascii=False)
+    return [{"type": "json", "data": {"data": payload}}]
+
+
+check("卡片能取群号", bot.extract_invite_card(invite_card()) == "100000003")
+check("普通 json 不当卡片",
+      bot.extract_invite_card([{"type": "json", "data": {"data": '{"app":"x"}'}}]) == "")
+check("加群指令", getattr(bot.handle_admin_command("加群 123456789"), "kind", None) == "join")
+
+
+async def invite_flow():
+    # 1) 主人邀请 → 走内核 joinGroup（不再依赖 set_group_add_request）
+    RPC_CALLS.clear()
+    w = FakeWS()
+    bot.CURRENT_WS = w
+    await bot.handle_event(w, invite_event(OWNER, gid=222333444, flag="s|222333444|2"))
+    joins = [c for c in RPC_CALLS if c[1].get("method") == "joinGroup"]
+    check("主人邀请走 joinGroup", bool(joins), RPC_CALLS)
+    check("带对了群号", joins and joins[0][1]["args"][0]["groupCode"] == "222333444", joins[:1])
+    check("主人收到结果", any("申请" in t or "已加入" in t for t in w.texts()), w.texts())
+    check("邀请记录已清", not bot.load_invites())
+
+    # 2) 陌生人邀请 → 不动内核，先问主人
+    RPC_CALLS.clear()
+    w2 = FakeWS()
+    bot.CURRENT_WS = w2
+    await bot.handle_event(w2, invite_event(10001, gid=333444555, flag="s|333444555|2"))
+    check("陌生人不触发加群", not RPC_CALLS, RPC_CALLS)
+    check("主人收到询问", any("有人" in t for t in w2.texts()), w2.texts())
+    check("邀请已记录", "333444555" in bot.load_invites())
+
+    # 3) 大号发邀请卡片 → 自动加群
+    RPC_CALLS.clear()
+    w3 = FakeWS()
+    bot.CURRENT_WS = w3
+    await bot.handle_event(w3, {"post_type": "message", "message_type": "private",
+                                "user_id": int(OWNER), "message": invite_card()})
+    joins = [c for c in RPC_CALLS if c[1].get("method") == "joinGroup"]
+    check("卡片触发 joinGroup", joins and joins[0][1]["args"][0]["groupCode"] == "100000003", RPC_CALLS)
+    check("卡片有回执", any("已" in t for t in w3.texts()), w3.texts())
+
+    # 4) 手动「加群 <群号>」
+    RPC_CALLS.clear()
+    w4 = FakeWS()
+    bot.CURRENT_WS = w4
+    await bot.handle_admin_private(w4, OWNER, "加群 444555666", [])
+    check("手动加群", any(c[1].get("args", [{}])[0].get("groupCode") == "444555666"
+                         for c in RPC_CALLS if c[1].get("method") == "joinGroup"), RPC_CALLS)
+
+
+asyncio.run(invite_flow())
 
 print()
 if FAILS:
