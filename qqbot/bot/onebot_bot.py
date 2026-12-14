@@ -1390,21 +1390,56 @@ def extract_content(segments) -> tuple[str, bool, list[str]]:
     return "".join(parts).strip(), mentioned, images
 
 
+def _image_size(raw: bytes):
+    """PNG/JPEG 尺寸探测，用来判断拿到的是原图还是缩略图。"""
+    import struct
+    try:
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h = struct.unpack(">II", raw[16:24])
+            return w, h
+        if raw[:2] == b"\xff\xd8":
+            i, n = 2, len(raw)
+            while i < n - 9:
+                if raw[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = raw[i + 1]
+                if marker == 0xFF:          # 填充字节
+                    i += 1
+                    continue
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:  # 无长度段
+                    i += 2
+                    continue
+                seg_len = struct.unpack(">H", raw[i + 2:i + 4])[0]
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", raw[i + 5:i + 9])   # SOF: 高在前
+                    return w, h
+                i += 2 + seg_len
+    except Exception:
+        return None
+    return None
+
+
 async def fetch_image_data_uri(session, url: str) -> str | None:
     """Download one group image and turn it into a data: URI for the model."""
     try:
-        async with session.get(url, timeout=25) as resp:
+        async with session.get(url, timeout=30) as resp:
             if resp.status != 200:
                 print(f"[bot] image http {resp.status}: {url[:80]}", flush=True)
                 return None
-            raw = await resp.content.read(VISION_MAX_BYTES + 1)
+            # 注意：content.read(n) 可能只返回一段就返回，会喂给模型半张图；必须整包读完
+            raw = await resp.read()
             if len(raw) > VISION_MAX_BYTES:
-                print(f"[bot] image too big (> {VISION_MAX_BYTES} B), skipped", flush=True)
+                print(f"[bot] image too big ({len(raw)} B > {VISION_MAX_BYTES} B), skipped",
+                      flush=True)
                 return None
             mime = (resp.headers.get("Content-Type") or "image/jpeg").split(";")[0].strip()
             if not mime.startswith("image/"):
                 mime = "image/jpeg"
-            print(f"[bot] image ok {len(raw)} B {mime}", flush=True)
+            size = _image_size(raw)
+            dims = f"{size[0]}x{size[1]}" if size else "?"
+            print(f"[bot] image ok {len(raw)} B {mime} {dims} "
+                  f"(content-length={resp.headers.get('Content-Length', '?')})", flush=True)
             return f"data:{mime};base64," + base64.b64encode(raw).decode()
     except Exception as exc:
         print(f"[bot] image fetch failed: {type(exc).__name__}: {exc}", flush=True)
