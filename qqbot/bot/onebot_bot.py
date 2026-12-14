@@ -115,6 +115,8 @@ SEARCH_HINT = ("（这次附带了实时搜索结果，务必以搜索结果为�
 
 histories: dict[str, list[str]] = {}
 last_spoke: dict[str, float] = {}
+known_groups: dict[str, str] = {}            # gid -> 群名（主动向 OneBot 查到的真实群列表）
+_last_group_refresh: float = 0.0
 recent_replies: dict[str, list[str]] = {}   # 最近几条回复，用于压制口头禅密度
 self_id: int = 0
 
@@ -293,6 +295,55 @@ def is_owner(uid) -> bool:
 def _every_n(prob: float) -> str:
     """把插话概率翻成『每 N 条消息一次』这种更好懂的说法。"""
     return "∞" if prob <= 0 else str(max(1, round(1 / prob)))
+
+
+async def fetch_group_list(timeout: float = 10.0) -> dict[str, str]:
+    """另开一条 WS 向 OneBot 要真实群列表（不影响主连接）。"""
+    groups: dict[str, str] = {}
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.ws_connect(WS_URL, timeout=timeout) as ws:
+                echo = f"grouplist-{int(time.time() * 1000)}"
+                await ws.send_str(json.dumps(
+                    {"action": "get_group_list", "params": {}, "echo": echo}))
+                while True:
+                    msg = await asyncio.wait_for(ws.receive(), timeout=timeout)
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    data = json.loads(msg.data)
+                    if data.get("echo") != echo:
+                        continue
+                    for g in data.get("data") or []:
+                        gid = str(g.get("group_id") or "")
+                        if gid:
+                            groups[gid] = g.get("group_name") or ""
+                    break
+    except Exception as exc:
+        print(f"[bot] group list refresh failed: {type(exc).__name__}: {exc}", flush=True)
+    return groups
+
+
+async def group_refresh_loop(interval: float = 600.0) -> None:
+    """定期刷新群列表；重启后即使某个群没说话，状态里也能看到它。"""
+    global _last_group_refresh
+    while True:
+        groups = await fetch_group_list()
+        if groups:
+            known_groups.clear()
+            known_groups.update(groups)
+            _last_group_refresh = time.time()
+            names = "、".join(f"{n or '?'}({g})" for g, n in known_groups.items())
+            print(f"[bot] 在 {len(groups)} 个群：{names}", flush=True)
+        await asyncio.sleep(interval)
+
+
+def _groups_line() -> str:
+    """状态里那行群信息：优先用真实群列表，拿不到再退回『本次见过』。"""
+    seen = sorted(k.split(":", 1)[1] for k in histories if k.startswith("group:"))
+    if known_groups:
+        items = "、".join(f"{name or '?'}({gid})" for gid, name in sorted(known_groups.items()))
+        return f"在的群（{len(known_groups)}）：{items}"
+    return f"本次见过的群：{'、'.join(seen) if seen else '（暂无）'}"
 
 
 def describe_persona(p: dict) -> str:
@@ -484,7 +535,7 @@ def admin_status() -> str:
         f"冷却 {base['min_interval']:.0f}s ｜ 联网 {search_label(base)}",
         f"默认覆盖：{'有' if default_ov else '无'} ｜ 群覆盖：{len(group_ov)} 个",
         f"人格库：{'、'.join(library) if library else '（空）'}",
-        f"本次见过的群：{'、'.join(seen) if seen else '（暂无）'}",
+        _groups_line(),
     ])
 
 
@@ -596,12 +647,20 @@ def handle_admin_command(text: str) -> str:
         seen = sorted(k.split(":", 1)[1] for k in histories if k.startswith("group:"))
         pinned = sorted((load_personas().get("groups") or {}).keys())
         group_ov = sorted((load_overrides().get("groups") or {}).keys())
-        return "\n".join([
-            f"本次见过的群：{'、'.join(seen) if seen else '（暂无）'}",
+        lines = []
+        if known_groups:
+            lines.append(f"在的群（{len(known_groups)}）：")
+            for gid, name in sorted(known_groups.items()):
+                mark = "  ← 本次说过话" if gid in seen else ""
+                lines.append(f"  {name or '?'} ({gid}){mark}")
+        else:
+            lines.append(f"本次见过的群：{'、'.join(seen) if seen else '（暂无，等刷新）'}")
+        lines += [
             f"personas.json 单独设定：{'、'.join(pinned) if pinned else '（无）'}",
             f"运行期覆盖：{'、'.join(group_ov) if group_ov else '（无）'}",
             "看单个群：群 <群号>",
-        ])
+        ]
+        return "\n".join(lines)
 
     m = ADMIN_GROUP.match(text)
     if m:
@@ -1737,6 +1796,7 @@ async def run() -> None:
     global self_id, CURRENT_WS
     backoff = 3
     asyncio.create_task(flush_loop())
+    asyncio.create_task(group_refresh_loop())
     while True:
         try:
             async with aiohttp.ClientSession() as session:
