@@ -140,6 +140,27 @@ powershell -File tools\commit.ps1 -Message "feat: xxx"   # 检查 + 提交一步
 - **本机**：用 `tools\commit.ps1`（先检查再提交），或手动先跑 `privacy_check.py`
 - **正常环境**（无沙箱限制）：`git config core.hooksPath .githooks` 启用真钩子，`.githooks/pre-commit` 已就位
 
+### 「忽略规则」本身也是信息
+
+这条值得单独记一笔：`.gitignore` 是要提交的公开文件，里面的**目录名/脚本名会暴露你本地在做什么**。
+比如曾经有过：
+
+```
+ocr*/            ← 说明你在做某部作品的 OCR
+npc人物小传/        ← 说明你在写角色卡
+角色记忆/  analyze_style.py  pack_push3.py   ← 一条完整的人设工作流水线
+```
+
+这些名字拼起来，外人就能推断出你的私人项目。所以规则分两处：
+
+| 放哪 | 放什么 | 是否公开 |
+|---|---|---|
+| `.gitignore` | 对任何使用者都有意义的通用规则（`.env`、`__pycache__`、`*.key`…） | ✅ 公开 |
+| `.git/info/exclude` | 本机路径、私人目录、一次性脚本 | ❌ 永不提交 |
+
+写 `.gitignore` 之前先问一句：**这条规则外人看了能推断出什么？** 能推断出私人内容的，就写进 local exclude。
+`privacy_check.py` 也加了对应的自动检查：`.gitignore` 里出现非 ASCII 的模式（中文目录名等）会直接拒绝提交。
+
 ## 提交规范（建议）
 
 - 一次线上变更 = 一次提交，commit message 写清「改了什么 + 为什么」

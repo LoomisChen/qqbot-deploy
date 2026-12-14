@@ -103,6 +103,20 @@ def is_date_like(num: str) -> bool:
     return 1990 <= y <= 2035 and 1 <= m <= 12 and 1 <= d <= 31
 
 
+def check_gitignore(path: str, lines: list[str]) -> list[tuple[int, str]]:
+    """`.gitignore` 是非注释行里的非 ASCII 模式 = 私人目录名，会泄露本地信息。"""
+    if os.path.basename(path) != ".gitignore":
+        return []
+    problems = []
+    for no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if any(ord(ch) > 127 for ch in stripped):
+            problems.append((no, f"GITIGNORE_PRIVATE_PATH: {stripped[:60]}"))
+    return problems
+
+
 def scan_line(line: str, path: str) -> list[str]:
     problems = []
     for name, pattern in PATTERNS:
@@ -149,6 +163,9 @@ def check(paths: list[str]) -> int:
             for problem in scan_line(line, rel):
                 findings += 1
                 print(f"{rel}:{no}: [{problem}] {line.strip()[:100]}")
+        for no, problem in check_gitignore(rel, lines):
+            findings += 1
+            print(f"{rel}:{no}: [{problem}] {lines[no - 1].strip()[:100]}")
     if findings:
         print(f"\n❌ 发现 {findings} 处可疑内容，已阻止提交。")
         print("   确属误报时：改掉它，或在该文件里加注释说明（如 # privacy-ok）。")
