@@ -115,6 +115,31 @@ $env:PATH = "<repo>\.tools\mingit\cmd;" + $env:PATH
 .tools\mingit\cmd\git.exe push origin --tags
 ```
 
+## 提交前隐私检查
+
+仓库自带 `tools/privacy_check.py`，提交前会扫这几类东西：
+
+| 类别 | 例子 |
+|---|---|
+| 密钥 | `sk-…`、`LTAI…`（阿里云 AK）、私钥头、GitHub token |
+| 基础设施 | 公网 IP、实例 ID `i-bp…` |
+| 本机信息 | `C:\Users\<用户名>` 绝对路径 |
+| 疑似 QQ / 群号 | 8–11 位数字（时间戳、`YYYYMMDD` 日期、测试占位号会被自动放过） |
+
+```powershell
+python tools\privacy_check.py            # 检查暂存区（默认）
+python tools\privacy_check.py --all      # 检查全部跟踪文件
+powershell -File tools\commit.ps1 -Message "feat: xxx"   # 检查 + 提交一步到位
+```
+
+### 为什么用包装命令而不是 git hook
+
+本机 DSH 沙箱禁止 MinGit 的 `sh.exe` 创建管道，**git 钩子根本跑不起来**（`Win32 error 5`）。
+所以分两条路：
+
+- **本机**：用 `tools\commit.ps1`（先检查再提交），或手动先跑 `privacy_check.py`
+- **正常环境**（无沙箱限制）：`git config core.hooksPath .githooks` 启用真钩子，`.githooks/pre-commit` 已就位
+
 ## 提交规范（建议）
 
 - 一次线上变更 = 一次提交，commit message 写清「改了什么 + 为什么」
