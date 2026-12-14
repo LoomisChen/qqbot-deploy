@@ -154,7 +154,16 @@ CMD_LIST_PERSONAS = re.compile(
     r"^\s*[/#]?\s*(?:人格库|人设库|有哪些人设|有哪些人格|列一下人设|列出人设|人设列表)\s*[?？]?\s*$")
 CMD_MUTE = re.compile(r"^\s*[/#]?\s*(?:闭嘴|别说话|安静点|少说话|不爱说话|别插话)\s*$")
 CMD_ACTIVE = re.compile(r"^\s*[/#]?\s*(?:活跃点|多说点|话多点|积极点|多说说话)\s*$")
-COMMAND_HINT = re.compile(r"人格|人设|性格|设定|改名|闭嘴|恢复默认|活跃点|安静点|人格库|换人设|切换人格")
+CMD_SET_ACTIVITY = re.compile(
+    r"^\s*[/#]?\s*(?:活跃度|话痨度|回复率|活跃率)\s*"
+    r"(?:(?:改成|设为|设置|调到|为|[:：]|　)\s*)?"
+    r"(?P<value>\d{1,3}(?:\.\d+)?)\s*[%％]?\s*$")
+CMD_RESET_ACTIVITY = re.compile(
+    r"^\s*[/#]?\s*(?:活跃度|话痨度|回复率|活跃率)\s*(?:改成|设为|调成|回到)?\s*"
+    r"(?:默认|原样|恢复默认)\s*$")
+CMD_SHOW_ACTIVITY = re.compile(r"^\s*[/#]?\s*(?:活跃度|话痨度|回复率|活跃率)\s*[?？]?\s*$")
+COMMAND_HINT = re.compile(r"人格|人设|性格|设定|改名|闭嘴|恢复默认|活跃点|活跃度|安静点|"
+                          r"人格库|换人设|切换人格")
 
 
 def _load_json_cached(path: str, cache_attr: str, mtime_attr: str) -> dict:
@@ -281,6 +290,11 @@ def is_owner(uid) -> bool:
     return bool(OWNER_QQ) and str(uid) in OWNER_QQ
 
 
+def _every_n(prob: float) -> str:
+    """把插话概率翻成『每 N 条消息一次』这种更好懂的说法。"""
+    return "∞" if prob <= 0 else str(max(1, round(1 / prob)))
+
+
 def describe_persona(p: dict) -> str:
     search = "跟随全局" if p["search"] is None else ("开" if p["search"] else "关")
     model = p.get("model") or f"{MODEL}（全局）"
@@ -376,7 +390,7 @@ ADMIN_HELP = """🛠 千问 · 管理通道
 状态 ｜ 帮助
 人格 / 人格：<描述> / 重置
 改名：<名字>
-活跃点 / 闭嘴
+活跃点 / 闭嘴 / 活跃度 30% / 活跃度 默认
 联网 开|关|跟随 ｜ 看图 开|关|跟随
 人格库 ｜ 切换人格：<名字>
 群列表 ｜ 群 <群号>
@@ -1194,6 +1208,41 @@ def handle_owner_command(group_id: str, text: str) -> str | None:
 
     current = persona_for(group_id)
     library = load_persona_library()
+
+    m = CMD_RESET_ACTIVITY.match(text)
+    if m:
+        data, bucket = _override_bucket(group_id)
+        bucket.pop("reply_prob", None)
+        bucket.pop("min_interval", None)
+        save_overrides(data)
+        base = persona_for(group_id)
+        print(f"[bot] owner reset activity for {group_id}", flush=True)
+        return (f"好，活跃度回到默认：{base['reply_prob']:.0%}"
+                f"（约每 {_every_n(base['reply_prob'])} 条消息接一次）")
+
+    m = CMD_SET_ACTIVITY.match(text)
+    if m:
+        val = float(m.group("value"))
+        prob = val / 100.0 if val > 1 else val      # 30 / 30% / 0.3 都认
+        prob = round(max(0.0, min(1.0, prob)), 4)
+        data, bucket = _override_bucket(group_id)
+        if prob <= 0:
+            bucket["reply_prob"] = 0.0
+            save_overrides(data)
+            print(f"[bot] owner set activity for {group_id}: 0", flush=True)
+            return "好，这个群改成只回 @，不主动插话。"
+        bucket["reply_prob"] = prob
+        save_overrides(data)
+        print(f"[bot] owner set activity for {group_id}: {prob}", flush=True)
+        return (f"好，这个群活跃度设为 {prob:.0%}"
+                f"（约每 {_every_n(prob)} 条消息接一次）。\n"
+                "说「活跃度 默认」可还原。")
+
+    if CMD_SHOW_ACTIVITY.match(text):
+        cur = persona_for(group_id)
+        return (f"当前活跃度 {cur['reply_prob']:.0%}，同群冷却 {cur['min_interval']:.0f} 秒"
+                f"（约每 {_every_n(cur['reply_prob'])} 条接一次）。\n"
+                "改法：「活跃度 30%」「活跃度 0.5」「活跃度 默认」")
 
     m = CMD_SET_MODEL.match(text)
     if m:

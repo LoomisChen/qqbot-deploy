@@ -41,12 +41,20 @@ qqbot-group 容器（onebot_bot.py 群聊大脑）
 
 主人（`OWNER_QQ`）可用指令：`人格：…`、`改名：…`、`活跃点`、`闭嘴`、`你的人格`、`恢复默认`。
 
+**活跃度开关**（群里 @ 它、或直接发都行，只对当前群生效）：
+
+| 指令 | 效果 |
+|---|---|
+| `活跃度 30%` / `活跃度 30` / `活跃度0.3` | 插话概率设为该值（0.3 = 30%，超过 100% 按 100% 算） |
+| `活跃度` | 回报当前概率、冷却和「约每 N 条接一次」 |
+| `活跃度 默认` | 清掉覆盖，回到 `personas.json` 的设定 |
+| `活跃点` / `闭嘴` | 快捷档：35% / 0% |
+
 ## 常用命令
 
 ```bash
 # 看状态
-curl -s http://127.0.0.1:13000/api/status
-docker ps --format '{{.Names}} | {{.Status}}'
+curl -s http://127.0.0.1:13000/api/statusdocker ps --format '{{.Names}} | {{.Status}}'
 
 # 看日志
 docker logs -f --tail 50 qqbot-group
