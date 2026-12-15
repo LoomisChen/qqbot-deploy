@@ -18,6 +18,20 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+# 本机私人词表（不入库）：.git/info/privacy_denylist.txt，每行一个词。
+DENYLIST_FILE = os.path.join(ROOT, ".git", "info", "privacy_denylist.txt")
+
+
+def load_denylist() -> list[str]:
+    try:
+        with open(DENYLIST_FILE, encoding="utf-8") as fh:
+            return [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
+    except OSError:
+        return []
+
+
+DENYLIST = load_denylist()
+
 SAFE_NUMBERS = {f"1000000{i:02d}" for i in range(1, 21)} | {
     "123456789",      # 示例群号
     "1073741824",     # 1 GiB 字节数
@@ -119,6 +133,9 @@ def check_gitignore(path: str, lines: list[str]) -> list[tuple[int, str]]:
 
 def scan_line(line: str, path: str) -> list[str]:
     problems = []
+    for term in DENYLIST:
+        if term in line:
+            problems.append(f"PRIVACY_TERM: {term}")
     for name, pattern in PATTERNS:
         for m in pattern.finditer(line):
             text = m.group(0)
@@ -146,18 +163,30 @@ def scan_line(line: str, path: str) -> list[str]:
     return problems
 
 
+def read_lines(rel: str) -> list[str] | None:
+    """优先读 git 索引里的内容（即真正要被提交的版本），读不到再退回工作区文件。"""
+    try:
+        out = subprocess.run([git_exe(), "-C", ROOT, "show", f":{rel}"],
+                             capture_output=True)
+        if out.returncode == 0:
+            return out.stdout.decode("utf-8", "replace").splitlines(keepends=True)
+    except FileNotFoundError:
+        pass
+    full = os.path.join(ROOT, rel)
+    try:
+        with open(full, encoding="utf-8") as fh:
+            return fh.readlines()
+    except (UnicodeDecodeError, OSError):
+        return None
+
+
 def check(paths: list[str]) -> int:
     findings = 0
     for rel in paths:
-        full = os.path.join(ROOT, rel)
         if rel in SKIP_FILES or os.path.splitext(rel)[1].lower() in SKIP_EXT:
             continue
-        if not os.path.isfile(full):
-            continue
-        try:
-            with open(full, encoding="utf-8") as fh:
-                lines = fh.readlines()
-        except (UnicodeDecodeError, OSError):
+        lines = read_lines(rel)
+        if lines is None:
             continue
         for no, line in enumerate(lines, 1):
             for problem in scan_line(line, rel):

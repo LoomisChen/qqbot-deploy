@@ -6,15 +6,13 @@
 ```
 仓库根（<repo>）
 ├─ qqbot/                  ← QQ 机器人（当前主力）
-│  ├─ bot/                 onebot_bot.py、personas.json、compose、.env 模板
+│  ├─ bot/                 onebot_bot.py、compose、.env 模板
 │  ├─ waylay/              协议端 compose（无头 NTQQ）
 │  ├─ remote/              远端运维/诊断脚本（都是可在服务器上直接跑的 shell）
-│  ├─ STATUS.md            ★ 现场状态与踩坑记录（接手先看这个）
 │  └─ deploy.ps1           ★ 一键部署（上传 + 重启 + 打日志）
 ├─ qwen-agent/             之前的 Qwen-Agent WebUI（当前已停）
 ├─ rc.py                   ★ 在远程 ECS 上执行命令（走云助手 OpenAPI，不需要 SSH）
-├─ ecs_api.py / ecs_cas.py 阿里云 OpenAPI 直连调用器（签名 V1）
-└─ wechat-bot-research.md  早期方案调研
+└─ ecs_api.py / ecs_cas.py 阿里云 OpenAPI 直连调用器（签名 V1）
 ```
 
 ## 服务器
@@ -45,7 +43,7 @@ python rc.py --script-file qqbot\remote\health.sh
 
 - 本机 Python（DSH 自带）：`%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
 - 阿里云 AK：从 `%USERPROFILE%\.workbench\config.json` 读取（`rc.py` 内部完成，不写在仓库里）
-- 目标机上的 `/opt/qqbot-bot/`（首次部署见 `qqbot/STATUS.md` 的初始化记录）
+- 目标机上的 `/opt/qqbot-bot/`（首次部署的初始化记录保留在本机，不入库）
 
 ## 密钥与人设怎么管
 
@@ -143,12 +141,12 @@ powershell -File tools\commit.ps1 -Message "feat: xxx"   # 检查 + 提交一步
 ### 「忽略规则」本身也是信息
 
 这条值得单独记一笔：`.gitignore` 是要提交的公开文件，里面的**目录名/脚本名会暴露你本地在做什么**。
-比如曾经有过：
+比如类似下面这样的私人条目，就不该写进公开的 `.gitignore`：
 
 ```
-ocr*/            ← 说明你在做某部作品的 OCR
-npc人物小传/        ← 说明你在写角色卡
-角色记忆/  analyze_style.py  pack_push3.py   ← 一条完整的人设工作流水线
+book_ocr/           ← 说明你在做某部作品的 OCR
+character_notes/    ← 说明你在写角色卡
+private_tools/  style_mine.py        ← 一条私人工作流水线
 ```
 
 这些名字拼起来，外人就能推断出你的私人项目。所以规则分两处：
@@ -169,5 +167,5 @@ npc人物小传/        ← 说明你在写角色卡
 
 ## 状态与踩坑
 
-- 现场状态、待办、所有踩过的坑（镜像拉取 / 卷权限 / 403 的两种文案 / forced_search / 图片 URL）：见 [qqbot/STATUS.md](qqbot/STATUS.md)
+- 现场状态和踩坑记录保留在本机（`qqbot/STATUS.md`，不入库 —— 里面有群号、人设、群聊样例等私人内容）
 - 架构与运行参数：见 [qqbot/README.md](qqbot/README.md)

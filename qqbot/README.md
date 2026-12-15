@@ -82,7 +82,6 @@ config.example/              ★ 可入库的脱敏示例（复制成 config/ �
 waylay/
   docker-compose.yml         协议端编排（镜像自带 src，不要覆盖）
 remote/                      远端诊断/运维脚本，全部可直接在服务器上 sh 执行
-STATUS.md                    ★ 现场状态 + 踩坑记录
 deploy.ps1                   一键部署（本机运行，会把 config/ 一起上传）
 ```
 
@@ -122,7 +121,7 @@ powershell -File qqbot\deploy.ps1
 部署脚本会把 `config/personas.json` 上传成 `/opt/qqbot-bot/personas.json`，
 把 `config/personas/*.md` 上传到 `/opt/qqbot-bot/data/personas/`。
 
-## 坑（务必先读 STATUS.md）
+## 坑
 
 - waylay 的镜像**不要**再挂载本地 `src/`，会覆盖镜像里的桥接代码
 - compose 自动创建的命名卷是 root 所有，容器以 uid 1000 运行 → 必须先 chown
