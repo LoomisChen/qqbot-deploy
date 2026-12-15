@@ -130,6 +130,10 @@ python tools\privacy_check.py --all      # 检查全部跟踪文件
 powershell -File tools\commit.ps1 -Message "feat: xxx"   # 检查 + 提交一步到位
 ```
 
+**本机私人词表**：把不想出现在仓库里的词（QQ 昵称、群名、角色名等）写进
+`.git/info/privacy_denylist.txt`（每行一个，永不提交，已存在于 `.git/info/` 下）。
+检查脚本会自动读取它，暂存内容里出现任何一个词都会被拦下 —— 这样敏感词本身不需要写进代码。
+
 ### 为什么用包装命令而不是 git hook
 
 本机 DSH 沙箱禁止 MinGit 的 `sh.exe` 创建管道，**git 钩子根本跑不起来**（`Win32 error 5`）。
