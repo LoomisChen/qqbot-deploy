@@ -25,8 +25,30 @@ from datetime import datetime, timezone
 
 ENDPOINT = "https://ecs.aliyuncs.com/"
 VERSION = "2014-05-26"
-INSTANCE = "i-xxxxxxxxxxxxxxxxx"
-REGION = "cn-hangzhou"
+def _load_instance() -> str:
+    """Target instance id, kept OUT of the repo.
+
+    Order: env DSH_ECS_INSTANCE > gitignored secrets/ecs_instance.txt > redacted placeholder.
+    `tools/privacy_check.py` rejects real `i-bp...` ids in tracked files, so only the
+    placeholder may live here.
+    """
+    value = os.environ.get("DSH_ECS_INSTANCE", "").strip()
+    if value:
+        return value
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "secrets", "ecs_instance.txt")
+        with open(path, encoding="utf-8") as fh:
+            value = fh.read().strip().splitlines()[0].strip()
+        if value:
+            return value
+    except (OSError, IndexError):
+        pass
+    return "i-xxxxxxxxxxxxxxxxx"
+
+
+INSTANCE = _load_instance()
+REGION = os.environ.get("DSH_ECS_REGION", "cn-hangzhou")
 
 
 def percent_encode(value) -> str:

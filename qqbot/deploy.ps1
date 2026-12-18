@@ -63,6 +63,12 @@ $uploads = @(
     @{ local = (Join-Path $qqbot "bot\docker-compose.group.yml"); remote = "/opt/qqbot-bot/docker-compose.group.yml"; mode = "644" },
     @{ local = (Join-Path $qqbot "waylay\docker-compose.yml");    remote = "/opt/qqbot-bot/docker-compose.waylay.yml"; mode = "644" }
 )
+$modulesDir = Join-Path $qqbot "bot\modules"
+if (Test-Path $modulesDir) {
+    foreach ($mod in @(Get-ChildItem $modulesDir -Filter *.py -File)) {
+        $uploads += @{ local = $mod.FullName; remote = "/opt/qqbot-bot/modules/$($mod.Name)"; mode = "644" }
+    }
+}
 foreach ($card in $cards) {
     $uploads += @{ local = $card.FullName; remote = "/opt/qqbot-bot/data/personas/$($card.Name)"; mode = "644" }
 }

@@ -11,9 +11,15 @@ services:
       - .env.group
     volumes:
       - ./onebot_bot.py:/app/onebot_bot.py:ro
+      - ./modules:/app/modules:ro
       - ./personas.json:/app/personas.json:ro
       - ./data:/app/data
-    mem_limit: 300m
+      - /var/lib/docker/volumes/qqbot-bot_waylay_qq/_data:/waylay-qq:rw
+      # agy：只读挂载宿主机已登录的 CLI，OAuth 凭据单独可写供刷新；代理仅传给 agy 子进程。
+      - /root/.local/bin/agy:/usr/local/bin/agy:ro
+      - /root/.gemini/antigravity-cli:/root/.gemini/antigravity-cli:rw
+    # agy 每次回复会临时启动一个原生子进程，给大脑留出余量。
+    mem_limit: 512m
     security_opt:
       - no-new-privileges:true
     logging:
